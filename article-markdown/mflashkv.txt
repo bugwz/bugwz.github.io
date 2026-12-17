@@ -1,0 +1,1047 @@
+# 译 - MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving
+
+<div class="paper-shared">
+
+**MFlashKV: 面向高性能稀疏注意力推理服务的大语言模型与存储基础设施协同设计**
+
+Weiqi Xu¹, Weiwei Chen¹,*, Xunhao Lai¹, Linxuan Li¹, Jize Guo¹, Simin Xiong¹, Yusen Zhang¹, Jiaqi Zhuang¹, Jie Zhang², Shengwen Liang³, Junbin Ruan¹, Yanxi Wu¹, Xiaolong Li¹, Vito Zhang¹, Haichao Zhu¹, Xinjie Zhang¹, Mengge Liu¹, Xingyu Huang¹ and Junjie Yan¹
+
+¹ MiniMax, ² 北京大学, ³ 中国科学院大学. © 2026 MiniMax. All rights reserved.
+
+本文翻译 MiniMax 团队的 MFlashKV 论文. 在多轮智能体推理中, 模型提前两层选定稀疏注意力要读取的历史 KV 块, 用前面各层的计算时间完成索引扫描和跨节点读取. 论文介绍了索引压缩, 共享 KV 布局, 缓存预热和 GPU 驱动的 NVMe 访问, 并在 MiniMax-M4 上评估了端到端吞吐量, 延迟和模型精度.
+
+</div>
+
+# 0. 摘要
+
+Sparse attention makes long-context LLM inference tractable, yet multi-turn agent workflows still accumulate massive KV histories across tool calls and reasoning turns. With relevant blocks shifting dynamically across steps, retaining the full KV state remains essential, quickly exhausting GPU HBM and costly host DRAM. Offloading cold KV to a disaggregated SSD pool offers scalable, low-cost capacity, but incurs long cross-node read latency. As existing sparse-attention offloading systems treat the model as a black box, they lose the opportunity to hide this latency behind inference computation.
+
+稀疏注意力让大语言模型 (LLM) 能够处理长上下文, 但多轮智能体工作流仍会在调用工具和反复推理的过程中积累大量历史键值对 (KV). 每一步所需的块都在变化, 因而必须保留完整的 KV 状态. 这很快就会耗尽 GPU 的高带宽内存 (HBM) 和价格昂贵的主机 DRAM. 将冷 KV 卸载到独立的 SSD 池可以低成本扩容, 代价是跨节点读取延迟较高. 现有稀疏注意力卸载系统把模型视为黑盒, 错过了用推理计算掩盖这段延迟的机会.
+
+We present MFlashKV, a model-storage co-design for serving sparse attention from an HBM-SSD hierarchy, saving the cost of additional host DRAM. Its key insight is to make KV selection timing a model design choice. Specifically, a trained 2-layer lookahead produces the actual selections that attention consumes, eliminating prediction-induced corrections and creating separate windows for selection and fetching. Learned index compression and a shared, page-aligned KV representation reduce the work within these windows: the index stays in HBM, and each missing KV block requires one 4 KiB SSD read. To bound misses per window, a cache planner shares one exact-LRU HBM pool per GPU across layers and requests and warms it from prefill selections. A GPU-driven transport then batches asynchronous accesses for the remaining misses to local and remote SSDs without per-I/O CPU work at either endpoint. We apply MFlashKV to the 3T-parameter-class production model MiniMax-M4. MFlashKV preserves model accuracy and achieves HBM-level throughput while storing KV on SSDs. Compared with Janus, the state-of-the-art speculative prefetching system, MFlashKV delivers 1.5-1.8× the output throughput and reduces latency per output token by 48-52%.
+
+我们提出 MFlashKV, 通过协同设计模型和存储系统, 用 HBM 和 SSD 两级存储为稀疏注意力提供数据, 省去额外的主机 DRAM 开销. 核心思路是让模型设计者决定何时选择 KV. 我们训练模型提前两层选块, 注意力直接使用选出的块, 从而省去预测失误后的纠正步骤, 为选块和取数分别留出时间. 可学习的索引压缩方法和按页对齐的共享 KV 表示减少了两个窗口内的工作量. 索引常驻 HBM, 每缺一个 KV 块只需从 SSD 读取一次 4 KiB 数据. 为控制每个窗口内的未命中次数, 缓存规划器让每块 GPU 的各层和各请求共享一个严格按最近最少使用顺序 (LRU) 淘汰的 HBM 池, 并用预填充阶段的选块结果预热缓存. GPU 驱动的传输模块对其余未命中的块批量异步访问本地和远端 SSD, 两端 CPU 均无须逐条处理 I/O. 我们将 MFlashKV 应用于 3 万亿参数级的生产模型 MiniMax-M4. 将 KV 存在 SSD 上时, MFlashKV 保持了模型精度, 吞吐量达到将 KV 存在 HBM 中的水平. 与当时领先的推测式预取系统 Janus 相比, 输出吞吐量达到其 1.5 至 1.8 倍, 每个输出 token 的延迟降低了 48% 至 52%.
+
+<div class="paper-shared">
+
+![figure-1](/assets/images/posts/mflashkv/figure-1.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 1: Comparison of different sparse attention serving designs in terms of per-token speed and KV storage capacity. MFlashKV co-designs the model and storage hierarchy to accommodate PB-scale KV histories on a disaggregated SSD pool while serving multi-turn agents at HBM-level speed.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 1: 不同稀疏注意力服务方案的单 token 生成速度和 KV 存储容量. MFlashKV 协同设计模型与存储层次, 用独立的 SSD 池容纳 PB 级历史 KV, 以接近 HBM 的速度服务多轮智能体.</span>
+
+</div>
+
+# 1. 引言 (Introduction)
+
+Recently, large language models (LLMs) are moving beyond single-turn question answering to multi-turn agentic workflows (Guan et al. 2025; Jimenez et al. 2024; Li et al. 2025b). An agent repeatedly reasons, invokes tools, and incorporates their outputs into its context through append prefill. Over many rounds, a single session accumulates hundreds of thousands of tokens, imposing tremendous computation and storage burdens. To alleviate the O(L²) cost of full attention over a sequence of length L, several long-context models have adopted block sparse attention (Lai et al. 2026b; Lu et al. 2025; Yuan et al. 2025). Specifically, at each sparse layer, a lightweight indexer selects the Top-k relevant blocks from the full KV history for the next attention computation.
+
+大语言模型正从单轮问答走向多轮智能体工作流 (Guan 等, 2025, Jimenez 等, 2024, Li 等, 2025b). 智能体反复推理, 调用工具, 通过追加预填充把工具输出纳入上下文. 多轮下来, 单个会话就会积累数十万个 token, 给计算和存储带来沉重负担. 对长度为 L 的序列, 全注意力的计算开销为 O(L²). 为降低这一开销, 一些长上下文模型采用块稀疏注意力 (Lai 等, 2026b, Lu 等, 2025, Yuan 等, 2025). 每个稀疏层都有一个轻量索引器, 从完整历史 KV 中选出最相关的 k 个块供接下来的注意力计算使用.
+
+While sparse attention substantially reduces computation and memory traffic per step, the relevant blocks vary drastically across agent rounds and decoding steps. The storage system must therefore accommodate the entire KV history so it remains available. Systems such as HiSparse (Xie et al. 2026a) and ECHO (Liu et al. 2026a) address this capacity demand by caching only hot KV in GPU HBM and retaining the complete KV in host DRAM. However, this design strategy is no longer sustainable because of DRAM's cost (~22× more expensive than SSDs) and capacity limits. Our experiments show that the retained state of concurrently paused agent sessions can reach tens of terabytes, while a server node has up to 4 TB of DRAM.
+
+稀疏注意力大幅减少了每一步的计算量和访存量, 但智能体不同轮次和解码步骤所需的块差异很大, 存储系统必须保留全部历史 KV 以备调用. HiSparse (Xie 等, 2026a) 和 ECHO (Liu 等, 2026a) 等系统只在 GPU HBM 中缓存热点 KV, 将完整 KV 存在主机 DRAM 中. 然而 DRAM 的价格约为 SSD 的 22 倍, 容量也有限, 这种设计已经难以为继. 实验表明, 同时暂停的智能体会话所保留的状态可达数十 TB, 而单个服务器节点至多配备 4 TB DRAM.
+
+Given DRAM capacity and cost constraints, NVMe SSDs have become a promising alternative for storing KV caches. Existing approaches combine dynamic sparse attention with SSD offloading to reap the capacity benefits from SSDs (He et al. 2026; Zheng et al. 2026). They typically hide the SSD read penalty (40 μs per page) via computation-I/O overlapping. To this end, the storage system needs to know what to read in advance. However, block sparse attention identifies its final read set only immediately before the target layer performs attention, leaving no opportunity to overlap computation with SSD access (Zheng et al. 2026). Speculative prefetching schemes, such as Janus (He et al. 2026), can address this issue by prefetching the target read set earlier. Specifically, for each target layer using the Janus strategy, the indexer runs twice. The first pass uses an earlier hidden state to predict which blocks to prefetch, allowing SSD reads to overlap preceding computation. The second pass uses the target layer's own hidden state to determine the final Top-k and identify any missing blocks that require corrective reads. However, deploying Janus directly on production LLM systems faces three prominent challenges:
+
+受 DRAM 容量和成本限制, NVMe SSD 成为存储 KV 缓存的有力候选. 现有方法将动态稀疏注意力和 SSD 卸载结合起来, 利用 SSD 的容量优势 (He 等, 2026, Zheng 等, 2026). 通常系统让计算和 I/O 重叠, 以掩盖每页 40 μs 的读取开销. 为此, 存储系统必须提前知道该读什么. 可块稀疏注意力直到目标层即将计算注意力时才能确定最终读集, 已经来不及把 SSD 访问与计算重叠起来 (Zheng 等, 2026). Janus (He 等, 2026) 等推测式预取方案会提前预取目标读集. 采用 Janus 时, 每个目标层要运行两遍索引器. 第一遍用较早的隐藏状态预测要预取的块, 让 SSD 读取与前面的计算重叠. 第二遍用目标层自身的隐藏状态确定最终的 Top-k, 找出需要补读的块. 直接把 Janus 部署到生产大模型系统中会遇到三个突出问题.
+
+Storage disaggregation imposes longer I/O latency than expected. Production LLM systems typically employ multiple storage nodes as a disaggregated SSD pool to support multi-turn agent serving, prefill-decode disaggregation, and global prefix deduplication under multi-node DP-EP deployment. Remote data access to the SSD pool relies on a remote CPU proxy to read data from SSDs into remote host memory and then have the remote CPU initiate an RDMA transfer, which adds software coordination to the critical path. In addition, as selected entries are scattered across the history, fetching misses individually produces massive small random reads. When each sparse KV entry (e.g. 256 B per token) is smaller than an SSD's minimum read granularity (4 KiB page), each miss still transfers an entire 4 KiB page, wasting SSD bandwidth and inflating queueing latency. Note that the entire batch is ready only when its last missing block reaches HBM. A single late remote read can therefore delay target-layer attention even after all local reads have completed.
+
+**存储解耦带来的 I/O 延迟高于预期.** 在多节点数据并行与专家并行 (DP-EP) 部署中, 生产系统通常将多个存储节点组成独立的 SSD 池, 支持多轮智能体服务, 预填充与解码分离和全局前缀去重. 远程访问依赖远端 CPU 代理, 先把数据从 SSD 读进远端主机内存, 再由远端 CPU 发起 RDMA 传输, 给关键路径增加了软件协调开销. 选中的条目散布在整段历史中, 逐项读取会产生大量小块随机读. 当单个稀疏 KV 条目 (如每个 token 256 B) 小于 SSD 最小读取粒度 (4 KiB 页) 时, 每次未命中仍要传输完整一页, 浪费带宽并拉长排队时间. 只有最后一个缺失块到达 HBM, 整批数据才算就绪. 即使所有本地读取都已完成, 一次迟到的远程读取也可能拖住目标层的注意力计算.
+
+High overheads brought by block selection. While sparse attention reads a fixed number of KV blocks, the indexer that selects them must score the entire history. Thus, its cost grows linearly with context length while the rest of a layer's computation stays constant. During decoding at a 1M-token context, the indexer's share of per-layer time rises from 16% at batch size 2 to 56% at batch size 64 and 63% at batch size 128, and 16K-token append prefill shows the same scaling from 17% at 64K to 66% at 1M (cf. Section 3). A scan of this length cannot be hidden behind preceding computation: during decoding, the time it takes eats into the window available for KV prefetching, while during append prefill it directly inflates forward latency. The two-pass mechanism in Janus compounds this cost: even if every prediction is correct and every required block is already in HBM, attention must still wait for the second indexer pass. In addition, the index keys grow with context and compete with KV blocks for HBM space.
+
+**选块开销高.** 稀疏注意力读取的 KV 块数固定, 但索引器需要给全部历史打分. 上下文越长, 开销就越大, 两者呈线性关系, 而层内其他计算量保持不变. 在 1M 个 token 的上下文下解码时, 批量从 2 增至 64 再到 128, 索引器占单层耗时的比例从 16% 升至 56% 和 63%. 追加预填充 16K 个 token 时也有同样趋势, 历史长度从 64K 增至 1M, 占比从 17% 升至 66% (见第 3 节). 这么长的扫描无法靠前面的计算掩盖. 在解码时它挤占 KV 预取时间, 在追加预填充时则直接增加前向延迟. Janus 的两遍扫描进一步放大了开销. 即使预测全部正确, 所需的块都已在 HBM 中, 注意力仍要等第二遍扫描结束. 此外, 索引键也随上下文增长, 与 KV 块争用 HBM.
+
+Accuracy degradation induced by prefetching. Long I/O latency, together with block selection overheads, makes speculative prefetching schemes less effective. Moving selection one layer earlier, as Janus proposes, cannot hide such overheads. One may aggressively move selection two or three layers earlier. The difficulty comes from the changed hidden state available to the indexer. It can therefore change the selected blocks and impair model quality. In our preliminary experiments, directly substituting the pre-MoE state from two layers earlier without training adaptation reduces RULER-32K multi-key retrieval accuracy from 81.8% to 70.2%.
+
+**预取引起精度下降.** 较长的 I/O 延迟和选块开销削弱了推测式预取的效果. 像 Janus 那样提前一层选块无法掩盖这些开销. 可以更激进地提前两三层, 但此时索引器可用的隐藏状态变了, 可能选出不同的块, 损害模型质量. 初步实验中, 未经训练适配就直接换用前两层进入混合专家模块 (MoE) 前的状态, RULER-32K 多键检索准确率从 81.8% 降至 70.2%.
+
+The root cause of these challenges is the black-box nature of LLMs. Our key insight is that the model can be harnessed to determine a target layer's explicit read set from an earlier hidden state and simplify the block selection procedures. In response to these challenges, we introduce MFlashKV, a model-storage co-design of sparse-attention serving that preserves model quality and hides block selection and fetching behind preceding computation. Figure 1 compares prior works and MFlashKV in terms of per-token speed and KV storage capacity. MFlashKV accommodates PB-scale KV while performing agent serving at HBM-level speed.
+
+这些问题的根源在于把大模型视为黑盒. 我们发现, 可以利用模型本身从更早的隐藏状态确定目标层的读集, 简化选块过程. 为此, 我们提出 MFlashKV, 通过协同设计模型和存储系统, 在保持模型质量的同时, 让前面的计算掩盖选块与取数耗时. 图 1 从单 token 生成速度和 KV 存储容量两方面比较了已有工作和 MFlashKV. MFlashKV 可以容纳 PB 级 KV, 同时以 HBM 级速度服务智能体.
+
+To this end, MFlashKV first makes each layer's exact read set known early, and then makes both block selection and fetching short enough to hide behind the computation in between. Detailed technical contributions are as follows:
+
+为此, MFlashKV 先提前确定每层的确切读集, 再将选块和取数耗时缩短到足以被其间的计算掩盖. 具体技术贡献如下.
+
+Architecture-storage co-design for early explicit selection. We modify the block selection mechanism in our model so that prefetching no longer relies on prediction. Specifically, we train layer ℓ's indexer to explicitly determine its KV read set from the pre-MoE state of layer ℓ−2. As the selected Top-k block IDs become a native single-stage index, MFlashKV eliminates target-layer re-indexing and prediction-induced corrective reads in prior works, and the computation between the two layers becomes a window in which selection and fetching can be hidden. After continued training, our model with 2-layer lookahead maintains accuracy comparable to the original model across the evaluated tasks.
+
+**协同设计模型架构与存储, 提前确定选块结果.** 我们修改了模型的选块机制, 使预取摆脱对预测的依赖. 我们训练第 ℓ 层的索引器, 让它从第 ℓ-2 层进入 MoE 前的状态直接确定 KV 读集. 选出的 Top-k 块编号构成原生的单阶段索引, 省去了以往在目标层重新检索和因预测失误而补读的步骤. 两层之间的计算时间就可以用来选块和取数. 继续训练后, 提前两层选块的模型在各项评测中都保持了与原模型相当的准确率.
+
+Attention-storage co-design for low indexing overhead. MFlashKV reduces the indexer's computation so that block selection fits in the first part of this window. It uses Softmax Pool, a pooling operator learned with the model, to summarize every four neighboring index keys with one while preserving the keys that determine the selection, and stores the pooled keys in FP4. Each scan thus touches a quarter as many keys and fewer bytes per key, and completes within the source MoE block, delivering layer ℓ's final read set before layer ℓ−1 begins. The compressed keys also stay in HBM, so selection never waits on storage.
+
+**协同设计注意力与存储, 降低索引开销.** MFlashKV 减少了索引器的计算量, 让选块在窗口的前半段完成. 与模型共同训练的池化算子 Softmax Pool 将每四个相邻索引键合为一个, 保留决定选块结果的关键信息, 再用 FP4 存储. 每次扫描的键数降为原来的四分之一, 每个键的字节数也减少了. 扫描能在源层的 MoE 模块执行期间完成, 在第 ℓ-1 层开始前交付第 ℓ 层的最终读集. 压缩后的键常驻 HBM, 选块无须等待存储访问.
+
+Sparse KV layout and high-performance cross-node reads. MFlashKV then completes the selected reads within the rest of the window, by reading fewer blocks and making each read cheaper. A cache planner manages one exact-LRU pool per GPU shared across layers and requests and warms it from prefill selections, so that only a small fraction of the selected blocks must be read from SSDs. MFlashKV adopts a shared FP8 KV representation that maps each 16-token block to one aligned 4 KiB page, so each distinct missing block requires a single SSD page read, eliminating I/O bandwidth wastage. To fetch the missing blocks, it constructs a GPU-initiated, CPU-bypass I/O engine that posts chained one-sided RDMA writes to the SSD pool directly and fetches blocks back over GPUDirect RDMA. The GPU issues these reads asynchronously and overlaps them with layer ℓ−1's computation, without per-I/O coordination by the remote CPU.
+
+**稀疏 KV 布局与高性能跨节点读取.** MFlashKV 通过减少读块数量和单次读取开销, 在窗口剩余时间内读完所选数据. 缓存规划器在每块 GPU 上管理一个跨层和跨请求共享的精确 LRU 池, 用预填充的选块结果预热, 使得只有少数选中块需要从 SSD 读取. 共享的 FP8 KV 表示将每个含 16 个 token 的块映射到一个对齐的 4 KiB 页. 每个不同的缺失块只读一页, 避免浪费 I/O 带宽. 为取回这些块, 我们构建了由 GPU 发起并绕过 CPU 的 I/O 引擎, 直接向 SSD 池提交链式单边 RDMA 写, 通过 GPUDirect RDMA 取回数据. GPU 异步发起读取, 使之与第 ℓ-1 层计算重叠, 远端 CPU 无须逐次协调.
+
+MFlashKV has been deployed in a production LLM system running on a large-scale cluster. We evaluate it on a multi-node cluster testbed by replaying recorded agentic sessions. MFlashKV serves from SSDs at HBM-level performance: it reaches HBM-level throughput while the KV still fits in HBM, and its throughput keeps growing after the KV outgrows HBM. Against Janus, the state-of-the-art SSD-based system, MFlashKV delivers 1.5-1.8× its throughput at about half its median TPOT. Compared with HiSparse, which keeps the history in host DRAM, MFlashKV delivers 25.3% higher peak end-to-end throughput.
+
+MFlashKV 已部署在大规模集群的生产大模型系统中. 我们在多节点测试集群上回放记录下来的智能体会话. 历史 KV 仍能放入 HBM 时, MFlashKV 从 SSD 提供数据也能达到 HBM 级吞吐量. 超出 HBM 容量后, 吞吐量继续增长. 与先进的 SSD 系统 Janus 相比, MFlashKV 的吞吐量为其 1.5 至 1.8 倍, 每个输出 token 耗时 (TPOT) 的中位数约为其一半. 与将历史存入主机 DRAM 的 HiSparse 相比, MFlashKV 的端到端峰值吞吐量高出 25.3%.
+
+# 2. 稀疏注意力基础 (Foundation of Sparse Attention)
+
+LLM inference comprises two phases: prefill and decode. Prefill processes all input tokens in parallel and emits the first output token. Decode then generates the remaining tokens autoregressively, one per step. Under full attention, each step attends to all preceding tokens, so recomputing their keys and values at every step would be prohibitively expensive on long sequences. Inference engines therefore maintain a key-value (KV) cache that stores them for reuse. While the KV caching strategy helps avoid redundant computations, it presents challenges under full attention, as its memory usage grows linearly with the length of the context. Furthermore, each decoding step requires access to the KV pairs of all preceding tokens, resulting in significant demands on both memory capacity and bandwidth, particularly in applications involving long contexts and high concurrency. To tackle these issues, state-of-the-art models such as DeepSeek-V4.1-Flash (DeepSeek-AI, 2026a) adopt sparse attention mechanisms.
+
+大模型推理分为预填充 (prefill) 和解码 (decode) 两个阶段. 预填充并行处理全部输入 token, 生成第一个输出 token. 随后解码以自回归方式逐步生成其余 token, 每步一个. 全注意力每步都要关注此前所有 token, 长序列上反复计算它们的键和值代价过高, 因此推理引擎用键值缓存保存这些结果以便复用. KV 缓存避免了重复计算, 但在全注意力下, 内存用量随上下文长度线性增长. 此外, 每个解码步骤都要访问此前所有 token 的键值对, 对内存容量和带宽要求很高, 在长上下文和高并发场景中尤其如此. 为解决这些问题, DeepSeek-V4.1-Flash (DeepSeek-AI, 2026a) 等先进模型采用了稀疏注意力.
+
+Sparse attention restricts each query to a subset of the context and thereby reduces computation and KV cache access overheads. We characterize existing sparse attention solutions along three dimensions that answer how context is selected, at what granularity selection occurs, and which KV representations are used to compute attention. (1) Selection mechanism determines how relevant context is identified. Solutions range from static patterns such as sliding windows and attention sinks (Beltagy et al. 2020; Xiao et al. 2024), to inference-time heuristics that score or evict tokens without retraining (Lee et al. 2024; Tang et al. 2024; Zhang et al. 2023), to learned selection trained jointly with the model (Lai et al. 2026b; Liu et al. 2025a). (2) Selection granularity specifies the unit of selection. Token-level selection (Lee et al. 2024; Liu et al. 2025a) scores each historical token and selects the Top-k individually, preserving accuracy at a scoring cost that grows with context length. Block-level selection (Lai et al. 2026b; Lu et al. 2025; Tang et al. 2024; Yuan et al. 2025) selects fixed-size blocks of contiguous tokens - using either block-level summaries or intra-block aggregation of token index scores - improving memory access contiguity and amortizing selection overhead, though coarse blocks may admit less relevant tokens. (3) KV representation determines whether attention operates on the original per-token KV (Liu et al. 2025a; Tang et al. 2024) or on entries compressed along the sequence dimension, such as NSA (Yuan et al. 2025) and the Compressed Sparse Attention (CSA) in DeepSeek-V4 and DeepSeek-V4.1-Flash (DeepSeek-AI, 2026a, b).
+
+稀疏注意力把每次查询限制在部分上下文内, 从而降低计算和 KV 缓存访问开销. 我们从三个方面描述现有方案. (1) **选择机制** 决定如何识别相关上下文. 既有滑动窗口和注意力汇聚点等静态模式 (Beltagy 等, 2020, Xiao 等, 2024), 也有无须重新训练, 在推理时给 token 打分或将其淘汰的启发式方法 (Lee 等, 2024, Tang 等, 2024, Zhang 等, 2023), 还有与模型联合训练的选择机制 (Lai 等, 2026b, Liu 等, 2025a). (2) **选择粒度** 决定选择的单位. 按 token 选择时 (Lee 等, 2024, Liu 等, 2025a), 系统逐个给历史 token 打分, 选出前 k 个, 能保持精度, 但打分开销随上下文长度线性增长. 按块选择时 (Lai 等, 2026b, Lu 等, 2025, Tang 等, 2024, Yuan 等, 2025), 系统依据块摘要或块内各 token 索引分数的聚合结果, 选取固定大小的连续 token 块. 这样能改善访存连续性, 分摊选择开销, 但块太大可能引入相关性较低的 token. (3) **KV 表示** 决定注意力使用逐个 token 的原始 KV (Liu 等, 2025a, Tang 等, 2024), 还是沿序列维度压缩的条目, 如 NSA (Yuan 等, 2025) 和 DeepSeek-V4 及 DeepSeek-V4.1-Flash 中的压缩稀疏注意力 (CSA) (DeepSeek-AI, 2026a, b).
+
+Several frontier open-source LLMs, including DeepSeek-V3.2 (Liu et al. 2025a), GLM-5 (GLM-5 Team et al. 2026), and MiniMax-M3 (Lai et al. 2026b), employ learned, query-dependent sparse attention over per-token KV, as does our target trillion-parameter model. Within this design space, DeepSeek- V3.2 selects individual tokens, whereas MiniMax-M3 and our target model select contiguous fixed-size blocks; operating at block granularity is naturally friendly to SSD offloading because each selected unit maps to a contiguous flash page rather than scattered sub-page reads. Such designs reduce attention computation and KV reads while largely preserving model quality, but they must retain the KV of every prior token, which accumulates across turns in agentic workloads. For trillion-parameter models, whose weights already occupy most of the HBM, this KV quickly exceeds the remaining capacity, and offloading it to host DRAM (Wang et al. 2026; Xie et al. 2026a) merely shifts the bottleneck. In our DeepSWE traces, a median session occupies 5.48 GB, and sessions paused for tool calls must keep their KV. By Little's law, a two-node serving unit hosts 1,700-4,000 such sessions, requiring 9.4-21.9 TB, or 2.4-5.5× its 4 TB of DRAM. SSDs offer far more capacity at a much lower cost per byte, making SSD-based sparse attention offloading (He et al. 2026; Zheng et al. 2026), which keeps the full KV cache on SSDs and fetches only the selected entries into HBM, a cost-effective choice for production serving.
+
+DeepSeek-V3.2 (Liu 等, 2025a), GLM-5 (GLM-5 Team 等, 2026) 和 MiniMax-M3 (Lai 等, 2026b) 等前沿开源大模型与我们的万亿参数级目标模型一样, 都在逐 token 的 KV 上采用与查询相关的可学习稀疏注意力. DeepSeek-V3.2 逐个选择 token, MiniMax-M3 和目标模型则选择固定大小的连续块. 块粒度天然适合 SSD 卸载, 每个选中单元都可映射到连续的闪存页, 避免零散的亚页读取. 这些设计大体保持了模型质量, 减少了注意力计算和 KV 读取, 但仍须保留此前每个 token 的 KV, 智能体任务中这些数据会逐轮累积. 万亿参数模型的权重已占去大部分 HBM, KV 很快就会超过剩余容量. 卸载到主机 DRAM (Wang 等, 2026, Xie 等, 2026a) 只是转移了瓶颈. 在 DeepSWE 记录中, 单个会话占用空间的中位数为 5.48 GB, 等待工具调用的会话也须保留 KV. 根据利特尔法则, 双节点服务单元要承载 1700 至 4000 个这样的会话, 需要 9.4 至 21.9 TB, 相当于其 4 TB DRAM 的 2.4 至 5.5 倍. SSD 容量大得多, 单位字节成本低得多. 将完整 KV 缓存在 SSD 上, 只把选中条目取到 HBM 的稀疏注意力卸载方案 (He 等, 2026, Zheng 等, 2026) 因而适合控制生产服务成本.
+
+<div class="paper-shared">
+
+![figure-2](/assets/images/posts/mflashkv/figure-2.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 2: SSD offloading for sparse attention with a fixed model, as in Janus (He et al. 2026) (steady state, prediction distance d = 1). Every layer ℓ applies layer ℓ+ 1's indexer to its hidden state to predict that layer's read set, and the predicted KV blocks are prefetched while computation proceeds. Each layer then recomputes its own exact Top-k and must fix up the blocks the prediction missed before attention.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 2: 模型固定时的稀疏注意力 SSD 卸载, 以 Janus (He 等, 2026) 为例, 处于稳态, 预测距离 d = 1. 每层 ℓ 用第 ℓ+1 层的索引器处理自身隐藏状态, 预测下一层的读集, 在计算期间预取预测的 KV 块. 每层还要重新计算自身准确的 Top-k, 在注意力计算前补齐预测遗漏的块.</span>
+
+</div>
+
+Figure 2 illustrates a representative architecture for SSD-backed sparse attention offloading. At the hardware level, the system comprises a GPU execution tier and an SSD storage tier. GPUs execute the model, CPUs manage metadata, and local SSDs back the retained KV history, with host DRAM optionally serving as an intermediate cache (a hierarchy shared by dense KV offloading (Liu et al. 2025b; Qiu et al. 2026a) and sparse systems (Zheng et al. 2026)). At the I/O level, requests are submitted either by the CPU (Liu et al. 2025b) or directly by GPU kernels (He et al. 2026; Qiu et al. 2026a), and some systems use different paths for reads and writes (He et al. 2026). At the algorithm level, offloading systems reduce exposed I/O latency by pipelining KV loading with layer-wise computation (Liu et al. 2025b; Qiu et al. 2026a), while sparse-attention systems further prefetch indexer keys in layer order (He et al. 2026) and prefetch KV entries ahead of attention. KV prefetching either reuses the selections of the previous decoding step (Zheng et al. 2026) or predicts the upcoming selections and issues corrective reads for misses (He et al. 2026). Systems also improve SSD access efficiency by consolidating KV entries into coarse-grained blocks (Zheng et al. 2026), batching transfers through GPU-native object abstractions (Qiu et al. 2026a), coalescing adjacent reads, and packing scattered writes (He et al. 2026).
+
+图 2 展示了一种典型的 SSD 稀疏注意力卸载架构. 硬件上, 系统分为 GPU 执行层和 SSD 存储层. GPU 执行模型, CPU 管理元数据, 本地 SSD 保存历史 KV, 主机 DRAM 可用作中间缓存. 稠密 KV 卸载 (Liu 等, 2025b, Qiu 等, 2026a) 和稀疏系统 (Zheng 等, 2026) 都采用这种层次. 在 I/O 层面, 请求由 CPU (Liu 等, 2025b) 或 GPU 内核 (He 等, 2026, Qiu 等, 2026a) 直接提交, 有的系统还把读写路径分开 (He 等, 2026). 算法上, 卸载系统将 KV 加载与逐层计算流水化, 缩短无法掩盖的 I/O 延迟 (Liu 等, 2025b, Qiu 等, 2026a). 稀疏注意力系统还按层预取索引键 (He 等, 2026), 在注意力计算前预取 KV 条目. 预取可以复用上个解码步骤的选择 (Zheng 等, 2026), 也可以预测接下来的选择再补读遗漏项 (He 等, 2026). 为提高 SSD 访问效率, 系统还会把 KV 条目合成大块 (Zheng 等, 2026), 用 GPU 原生对象抽象批量传输 (Qiu 等, 2026a), 合并相邻读取并打包分散的写入 (He 等, 2026).
+
+Although these designs effectively reduce I/O volume and hide SSD latency, they are all built on local SSDs attached to a single node. Production serving of trillion-parameter models, however, requires a disaggregated SSD pool across nodes to support multi-turn agent sessions, prefill-decode disaggregation, and global prefix deduplication under multi-node DP-EP deployment. Moving from local SSDs to this disaggregated setting exposes three challenges. First, remote SSD reads are too slow to hide within existing prefetch windows. Second, the indexer adds latency to the critical path. Third, existing prefetching cannot look far enough ahead without sacrificing model accuracy.
+
+这些设计能有效减少 I/O 量并掩盖 SSD 延迟, 但都建立在单节点本地 SSD 之上. 万亿参数模型的生产服务需要跨节点独立 SSD 池, 才能在多节点 DP-EP 部署下支持多轮智能体会话, 预填充与解码分离, 以及全局前缀去重. 从本地 SSD 转向这种架构会遇到三个问题. 第一, 现有预取窗口太短, 无法掩盖远程 SSD 读取延迟. 第二, 索引器增加了关键路径延迟. 第三, 现有预取方法很难在保持模型精度的前提下提前足够多层.
+
+# 3. 研究动机 (Motivation)
+
+To examine why existing sparse-attention offloading designs struggle when serving trillion-parameter models over a disaggregated SSD pool, we characterize storage access, index placement and scoring, and lookahead behavior on our production platform. We study HiSparse (Xie et al. 2026a) and ECHO (Liu et al. 2026a), which offload KV histories to host DRAM, alongside SolidAttention (Zheng et al. 2026) and Janus (He et al. 2026), which target single-node local SSDs. Our testbed serves the 3T-parameter-class MiniMax-M4 (68 layers) with three pipeline-parallel prefill instances and a multi-node decode instance (16-way data-parallel attention and expert parallelism), backed by a disaggregated pool of 32 low-latency NVMe SSDs across four nodes over RoCEv2, using DeepSWE coding-agent traces (Section 8.1).
+
+为弄清现有稀疏注意力卸载方案为何难以通过独立 SSD 池服务万亿参数模型, 我们在生产平台上分析了存储访问, 索引放置与打分, 以及前瞻选择的行为. 研究对象包括将历史 KV 卸载到主机 DRAM 的 HiSparse (Xie 等, 2026a) 和 ECHO (Liu 等, 2026a), 以及面向单节点本地 SSD 的 SolidAttention (Zheng 等, 2026) 和 Janus (He 等, 2026). 测试平台运行 3 万亿参数级的 MiniMax-M4 (68 层), 包括三个流水线并行的预填充实例和一个多节点解码实例 (16 路数据并行注意力与专家并行). 四个节点上的 32 块低延迟 NVMe SSD 通过 RoCEv2 组成独立存储池. 负载来自 DeepSWE 编程智能体运行记录 (第 8.1 节).
+
+<div class="paper-shared">
+
+![figure-3](/assets/images/posts/mflashkv/figure-3.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 3: Local reads at queue depth 128 per job. (a) 1-8 SSDs at four jobs per SSD. (b) 1-8 jobs per SSD on eight SSDs. Lines show 4 KiB-equivalent MIOPS, counting each 128 KiB read as 32 blocks. Bars in (b) show equivalent fio worker cores for 4 KiB random reads with interrupt coalescing.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 3: 每个作业队列深度为 128 时的本地读取. (a) 使用 1 至 8 块 SSD, 每盘 4 个作业. (b) 使用 8 块 SSD, 每盘 1 至 8 个作业. 折线为折算成 4 KiB 的每秒百万次操作数 (MIOPS), 一次 128 KiB 读取计作 32 块. (b) 中柱形为启用中断合并时 fio 随机读 4 KiB 所占用的等效 CPU 核数.</span>
+
+</div>
+
+<div class="paper-shared">
+
+<span class="paper-caption paper-lang-en" lang="en">Table 1: Latency of 4 KiB reads, in μs. Each remote fetch uses one SSD. Multi-block entries measure the time to complete the entire batch.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">表 1: 读取 4 KiB 的延迟, 单位为 μs. 每次远程取数使用一块 SSD. 多块读取计整批完成时间.</span>
+
+<div class="paper-table paper-lang-en" lang="en">
+
+|Read path|Blocks|P50|P99|
+|---|---|---|---|
+|Local, fio at QD1|1|32.3|37.1|
+|Remote, single read|1|65.6|82.4|
+|Remote, batched|64|137.0|155.7|
+|Remote, serial completion|16|802.1|825.6|
+
+</div>
+
+<div class="paper-table paper-lang-zh" lang="zh-CN">
+
+|读取路径|块数|P50|P99|
+|---|---|---|---|
+|本地, fio 队列深度 1|1|32.3|37.1|
+|远程单次读取|1|65.6|82.4|
+|远程批量读取|64|137.0|155.7|
+|远程串行完成|16|802.1|825.6|
+
+</div>
+
+</div>
+
+Observation 1: Disaggregated SSDs raise read latency and computational usage, and sparse attention's small random reads amplify both. Unlike the local SSDs used by Janus (He et al. 2026), disaggregated SSDs scale capacity independently of the computation, allowing the inference system to serve more concurrent sessions. Reaching them, however, adds a network round trip to every read: the median latency of a 4 KiB read doubles from 32.3 μs locally to 65.6 μs over RoCEv2 (Table 1). It also adds work for whichever processor drives the read.
+
+**观察 1. 独立 SSD 池增加了读取延迟和处理器开销, 稀疏注意力的小块随机读又放大了两者.** 与 Janus (He 等, 2026) 使用的本地 SSD 相比, 独立 SSD 池能独立于算力扩容, 支持更多并发会话. 代价是每次读取多一次网络往返. 表 1 显示, 读 4 KiB 的延迟中位数从本地的 32.3 μs 翻倍至经 RoCEv2 访问时的 65.6 μs. 负责发起读取的处理器也要做更多工作.
+
+Driving reads from the host CPU is costly even before the network is involved. On eight local SSDs, fio with interrupt coalescing delivers 6.7 MIOPS of 4 KiB random reads with one job per SSD and saturates at 20.6 MIOPS with four; doubling the jobs again raises CPU use from 27.8 to 42.4 equivalent cores without adding throughput (Figure 3(b)). A remote read through the host costs more still, as the remote CPU must also buffer the data in host memory and forward it to the GPU, adding CPU-GPU synchronization and an unnecessary data transfer (Tian and Gu, 2026). Submitting reads from the GPU removes this bottleneck: GPU-issued random reads scale nearly linearly with the number of SSDs (Figure 3(a)) and reach 28.2 MIOPS with a single job per SSD, on par with 128 KiB sequential reads. However, existing GPU-initiated I/O, as in BaM (Qureshi et al. 2023), follows a synchronous lock-step model, in which each GPU thread submits a request and then spins on the completion queue until it returns. These spinning threads occupy GPU compute resources for the entire duration of every read, and the longer latency of remote SSDs lengthens the time they are held. CPU-GPU cooperative designs such as CoPilotIO (Chen et al. 2026a) move CQ polling back to the CPU with hardware-barrier wakeups, yet they dedicate host CPU cores to polling and reach only SSDs on the local PCIe fabric.
+
+即使不经过网络, 主机 CPU 发起读取的代价也很高. 在 8 块本地 SSD 上启用中断合并, fio 每盘运行一个作业时, 4 KiB 随机读达到 6.7 MIOPS, 每盘四个时饱和于 20.6 MIOPS. 作业数再翻倍, 等效 CPU 核数从 27.8 升到 42.4, 吞吐量却没有增加 (图 3b). 经主机远程读取代价更高, 远端 CPU 还要把数据暂存在主机内存中再转发给 GPU, 增加了 CPU 与 GPU 的同步和一次多余的数据传输 (Tian 和 Gu, 2026). 改由 GPU 提交读取可以消除这一瓶颈. 随机读吞吐量随 SSD 数量近乎线性增长 (图 3a), 每盘一个作业就达到 28.2 MIOPS, 与 128 KiB 顺序读相当. 但 BaM (Qureshi 等, 2023) 等现有 GPU 发起的 I/O 采用同步执行方式, 每个 GPU 线程提交请求后在完成队列上自旋直至返回. 整个读取期间线程一直占用 GPU 计算资源, 远端 SSD 的延迟又延长了占用时间. CoPilotIO (Chen 等, 2026a) 等协作方案通过硬件屏障唤醒机制把完成队列轮询移回 CPU, 仍需专用 CPU 核轮询, 且只能访问本地 PCIe 互连上的 SSD.
+
+The access pattern of sparse attention amplifies both costs. The selected KV blocks are scattered across the sequence, so each layer issues many small random reads, and attention cannot start until the last of them has arrived. Every such read pays the per-request CPU or GPU cost above, and a read smaller than a page still transfers the whole page: fetching a single per-token 256 B KV entry transfers 4 KiB, wasting 93.8% of the bytes. If the reads are issued one after another, each also pays a full round trip, so fetching 16 blocks takes 802.1 μs at P50, nearly as long as an 812 μs decode layer (Table 1). Issued as one batch, 64 blocks complete in 137.0 μs, only 2.1× the latency of a single read, which cuts the per-block latency from 50.1 μs to 2.1 μs. This calls for a lightweight GPU-initiated I/O path that issues page-aligned reads in a batch as soon as the indexer identifies the missing blocks, and that holds neither CPU nor GPU compute while the reads are in flight.
+
+稀疏注意力的访问模式放大了这两项开销. 所选 KV 块散布在序列中, 每层发起许多小块随机读, 直到最后一块到达才能计算注意力. 每次读取都有上述 CPU 或 GPU 开销, 即使不足一页也要传输整页. 取一个 256 B 的 token 条目要传输 4 KiB, 浪费 93.8% 的字节. 串行读取还要逐次往返, 取 16 块的 P50 为 802.1 μs, 几乎等于一个解码层的 812 μs (表 1). 批量提交时, 64 块只需 137.0 μs, 是单次延迟的 2.1 倍, 每块分摊耗时从 50.1 μs 降至 2.1 μs. 因此需要轻量的 GPU 发起式 I/O 路径, 索引器一确定缺失块就批量提交页对齐读取, 读取期间释放 CPU 和 GPU 算力.
+
+<div class="paper-shared">
+
+![figure-4](/assets/images/posts/mflashkv/figure-4.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 4: Indexer compute and memory bottlenecks on MiniMax-M4. (a) Indexer share of per-layer decode time (indexer divided by indexer, sparse attention, and MoE; SSD I/O excluded) across batch sizes and history lengths. (b) Per-request HBM KV footprint across history lengths when offloading main KV with a 16K-token HBM cache and keeping FP4 index keys resident.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 4: MiniMax-M4 索引器的计算和内存瓶颈. (a) 不同批量与历史长度下, 索引器耗时占每层解码时间的比例. 分母为索引器, 稀疏注意力和 MoE 耗时之和, 不含 SSD I/O. (b) 主 KV 卸载后, HBM 保留 16K 个 token 的缓存及常驻 FP4 索引键时, 各历史长度下每个请求的 KV 显存占用.</span>
+
+</div>
+
+Observation 2: Sparse attention makes the downstream attention efficient but shifts the bottleneck to the indexer that feeds it. To select the Top-k blocks for each query, the indexer must still score every preceding token, computation costing O(L²) per layer over a sequence of length L, versus O(Lk) for the sparse attention itself. As shown in Figure 4(a), during decoding each layer's index scan grows linearly with both history length and batch size, whereas sparse attention and MoE compute grow much more slowly because weight loading dominates at small batches. At a 1M-token history, the indexer's share of per-layer decode time rises from 16% at batch size 2 to 56% at batch size 64 and 63% at batch size 128 (climbing from 14% at 64K to 56% at 1M at batch size 64); 16K-chunk append prefill exhibits the same scaling, rising from 17% at 64K to 66% at 1M. A scan of this size cannot be hidden behind the preceding layer: it outlasts the MoE block, and while the two overlap it competes with expert computation for the same compute units. Whether serialized or overlapped, the scan ends up on the critical path. More importantly, attention must wait for the scan to finish, even if all required KV blocks are already in HBM.
+
+**观察 2. 稀疏注意力提高了后续注意力计算的效率, 瓶颈却移到了为它提供数据的索引器上.** 为每个查询选出 Top-k 块, 索引器仍须给此前每个 token 打分. 对长度为 L 的序列, 每层开销为 O(L²), 稀疏注意力本身只有 O(Lk). 如图 4a 所示, 解码时每层索引扫描耗时随历史长度和批量线性增长. 小批量时权重加载占主导, 稀疏注意力和 MoE 计算耗时增长慢得多. 历史长 1M 个 token 时, 批量从 2 增至 64 和 128, 索引器占单层解码时间的比例从 16% 升至 56% 和 63%. 固定批量为 64, 历史从 64K 增至 1M, 占比从 14% 升至 56%. 以 16K 为一块做追加预填充时也从 17% 升至 66%. 扫描比上一层 MoE 模块耗时更长, 重叠执行时还与专家计算争用计算单元. 无论串行还是重叠, 扫描都落在关键路径上. 即使所有 KV 块都已在 HBM 中, 注意力也要等扫描结束.
+
+The indexer also dominates the HBM KV footprint once main KV is offloaded (Figure 4(b)). Even after quantizing the native FP16 index keys (256 B per token per layer) to unpooled FP4 (72 B per token per layer, including scales), the index keys still take 22% of per-request KV memory when all KV stays in HBM (against 256 B for FP8 shared KV). Once KV offloading retains only a bounded working set in HBM (0.27 GiB per request for a 16K-token cache), main KV stays fixed while the index keys grow linearly from 0.30 GiB at 64K tokens to 4.78 GiB at 1M, taking 53%-95% of each request's HBM KV footprint and limiting how many concurrent sessions fit on a GPU.
+
+主 KV 卸载后, 索引器还占用了大部分 KV 显存 (图 4b). 即使用未池化的 FP4 (含缩放因子每层每个 token 72 B) 取代原生 FP16 索引键 (256 B), 在全部 KV 常驻 HBM 时, 索引键仍占每请求 KV 内存的 22% (共享 FP8 KV 为 256 B). 卸载后 HBM 只保留有限工作集, 主 KV 占用固定 (16K 缓存每请求 0.27 GiB). 历史从 64K 增至 1M, 索引键却从 0.30 GiB 线性增长到 4.78 GiB, 占每请求 KV 显存的 53% 至 95%, 限制了单块 GPU 能承载的并发会话数.
+
+A direct remedy for both bottlenecks is to compress the index so that the scan is shorter and its HBM footprint is smaller, but naive compression sacrifices quality. A typical solution is Qwen3.8- Flash-Next (Qiu et al. 2026b), which compresses index keys along the sequence dimension via 4× uniform average pooling (AvgPool), merging each fixed-size window of consecutive keys into one representative. Although this reduces both scan time and index size, AvgPool treats all tokens in a window equally and ignores their large differences in importance. As a result, the indexer may miss important keys, degrading model accuracy. On an unadapted pre-trained checkpoint of MiniMax-M4, applying 4× AvgPool without retraining lowers RULER-32K multi-key retrieval accuracy from 81.8% to 28.2% (Table 4). This calls for a compact, HBM-resident index whose compression is learned with the model, so that the index scan fits behind preceding computation, index residency does not cap request concurrency once main KV is offloaded, and the keys that determine selection are preserved.
+
+压缩索引可以同时缩短扫描并减少显存占用, 但简单压缩会损害质量. 典型例子是 Qwen3.8-Flash-Next (Qiu 等, 2026b), 它沿序列维度做四倍均匀平均池化 (AvgPool), 将固定窗口内的连续键合为一个代表键. 这能缩短扫描并缩小索引, 但窗口内所有 token 权重相同, 忽略了重要性差异, 可能遗漏关键的键, 降低模型准确率. 在未经适配的 MiniMax-M4 预训练检查点上直接采用四倍 AvgPool, RULER-32K 多键检索准确率从 81.8% 降至 28.2% (表 4). 我们需要一种紧凑且常驻 HBM 的索引, 让压缩方法与模型共同学习, 保留决定选择结果的键, 让前面的计算足以掩盖扫描, 并避免主 KV 卸载后索引容量限制请求并发度.
+
+<div class="paper-shared">
+
+![figure-5](/assets/images/posts/mflashkv/figure-5.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 5: Training-free lookahead. (a) CDF of selection omission rates across layers 2-67, with equal weight per layer; the omission rate is one minus the Top-k overlap with the target layer's own selection. (b) RULER-32K MK accuracy when attention consumes the early selection without correction or retraining. None: layer-local baseline; 1-A: pre-attention state of layer ℓ−1; 2-M and 2-A: pre-MoE and pre-attention states of layer ℓ−2.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 5: 免训练前瞻. (a) 第 2 至 67 层选块遗漏率的累积分布, 各层等权. 遗漏率为 1 减去与目标层自身 Top-k 的重合率. (b) 不纠正也不重新训练, 注意力直接采用提前选择结果时的 RULER-32K MK 准确率. None 为本层基线, 1-A 取第 ℓ-1 层注意力前状态, 2-M 和 2-A 分别取第 ℓ-2 层 MoE 前和注意力前状态.</span>
+
+</div>
+
+Observation 3: Without training adaptation, looking far enough ahead costs either critical-path reads or model accuracy. Attention cannot proceed until all required KV blocks are ready in HBM. Preparing them involves running the indexer to select blocks and transferring the selected KV blocks from a disaggregated SSD pool. As Observations 1 and 2 indicate, both steps are slow, so the selection must be made as early as possible, while preserving accuracy, to leave enough slack to transfer the selected blocks. A straightforward way to meet this requirement is to predict each layer's selection several layers ahead. However, accurate prediction is non-trivial, and existing training-free schemes fall short of it. We follow Janus (He et al. 2026) and feed the target layer's indexer with three earlier hidden states: the pre-attention state of layer ℓ−1 (1-A), and the pre-MoE (2-M) and pre-attention (2-A) states of layer ℓ−2. Because each indexer is trained only on its own layer's hidden state, these earlier inputs shift its selections. Although Janus reports recall above 96% on its models, Figure 5(a) shows that the prediction is far less accurate on MiniMax-M4: in a typical layer, it misses 12.4%, 16.0%, and 18.0% of the blocks the layer actually selects for 1-A, 2-M, and 2-A, respectively, and in the worst layers it misses about half (47-54%). To preserve accuracy, Janus recomputes the exact selection and fetches the missed blocks through corrective reads. As shown in Figure 5(b), if attention instead uses the predicted blocks without correction, RULER-32K multi-key accuracy drops from 81.8% to 74.8%, 70.2%, and 70.0% for 1-A, 2-M, and 2-A, respectively. However, corrective reads fall back onto the critical path and stall attention, negating the benefit of prefetching and thus increasing inference latency (He et al. 2026). One key insight to resolve this dilemma is that earlier hidden states remain close to the target layer's input, with a cosine similarity of 0.85 to over 0.90 under target-layer normalization, suggesting that the indexer can learn to select accurately from them. This calls for training the model so that its early selection becomes its final selection: accurate enough for attention to consume directly, and early enough to hide remote reads.
+
+**观察 3. 缺少训练适配时, 将选择提前足够多层, 要么要在关键路径上补读, 要么会损失精度.** 所需 KV 块全部在 HBM 就绪后才能计算注意力. 准备工作包括用索引器选块和从独立 SSD 池传回选中的块. 观察 1 和 2 表明两步都慢, 必须在保持精度的前提下尽早选择, 给传输留足时间. 直接的办法是提前几层预测, 但准确预测并不容易, 现有免训练方法仍有差距. 我们沿用 Janus (He 等, 2026) 的方法, 分别将三种较早的隐藏状态送入目标层索引器, 即第 ℓ-1 层注意力前的状态 (1-A), 第 ℓ-2 层 MoE 前 (2-M) 和注意力前 (2-A) 的状态. 各索引器只用本层隐藏状态训练过, 提前取输入会改变选块结果. Janus 在其模型上报告的召回率超过 96%, 但图 5a 显示, 在 MiniMax-M4 的典型层上, 三种方法分别漏掉实际选中块的 12.4%, 16.0% 和 18.0%, 最差的层漏掉约一半 (47% 至 54%). 为保持精度, Janus 重新精确选块并补读. 如图 5b 所示, 若直接使用预测块, RULER-32K 多键准确率从 81.8% 分别降至 74.8%, 70.2% 和 70.0%. 但补读又回到关键路径, 阻塞注意力, 抵消预取收益, 增加推理延迟 (He 等, 2026). 破解这一困境的线索是较早的隐藏状态仍接近目标层输入. 用目标层参数归一化后, 余弦相似度从 0.85 到 0.90 以上, 说明索引器有望学会据此准确选块. 因此应训练模型将提前选择作为最终选择, 既准确到可供注意力直接使用, 又足够早以掩盖远程读取.
+
+# 4. MFlashKV 概览 (MFlashKV Overview)
+
+Section 3 shows why black-box offloading struggles over disaggregated SSDs: scattered remote reads incur high latency and processor overhead (Observation 1), uncompressed indexing burdens both compute and HBM capacity (Observation 2), and training-free lookahead trades accuracy for criticalpath corrective reads (Observation 3). MFlashKV resolves all three through model-storage co-design, serving sparse attention from an HBM-SSD hierarchy without a host-DRAM KV tier (Figure 6). To overcome the lookahead-accuracy dilemma, MFlashKV trains a 2-layer lookahead indexer so each layer announces its final read set early, eliminating target-layer re-indexing and corrective reads while opening a 1.5-layer window behind computation. To remove the indexing bottleneck, learned Softmax Pool compression with FP4 keys keeps full-history indices resident in HBM and shortens each scan to fit within the source MoE block. Finally, to tame scattered cross-node I/O within the remaining window, a 4 KiB page-aligned shared-KV layout maps every miss to a single SSD page, a global HBM cache planner warmed from prefill shrinks the miss batch, and a GPU-driven RDMA-NVMe engine executes local and remote reads in batches without occupying CPU or GPU cores while in flight.
+
+第 3 节说明了黑盒卸载为何难以适应独立 SSD 池. 分散的远程读取延迟和处理器开销高 (观察 1), 未压缩的索引消耗算力与 HBM 容量 (观察 2), 免训练前瞻则要在精度与关键路径补读之间取舍 (观察 3). MFlashKV 协同设计模型和存储, 用 HBM 和 SSD 两级存储提供稀疏注意力服务, 省去主机 DRAM 这一 KV 层 (图 6). 训练好的两层前瞻索引器让每层提前给出最终读集, 省去目标层重新检索和补读, 留出约 1.5 层计算时间. 可学习的 Softmax Pool 压缩配合 FP4 键使完整历史索引常驻 HBM, 每次扫描都能在源层 MoE 执行期间完成. 为在剩余时间内完成分散的跨节点 I/O, 共享 KV 布局按 4 KiB 页对齐, 每次未命中对应一个 SSD 页. 用预填充预热的全局 HBM 缓存规划器缩小未命中批次, GPU 驱动的 RDMA-NVMe 引擎批量执行本地和远程读取, 读取期间不占用 CPU 或 GPU 核心.
+
+<div class="paper-shared">
+
+![figure-6](/assets/images/posts/mflashkv/figure-6.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 6: MFlashKV architecture and per-layer KV read path.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 6: MFlashKV 架构与逐层 KV 读取路径.</span>
+
+</div>
+
+## 4.1 架构与请求生命周期 (Architecture and Request Lifecycle)
+
+MFlashKV organizes KV across two storage tiers (Figure 6). On each serving GPU, HBM holds model weights, runtime buffers, active sessions' full compressed index keys, pinned sink and local KV blocks, and one global HBM cache pool shared across all offloaded layers and requests. Three GPU-side modules drive each offloaded layer: a trained lookahead indexer, the MFlashKV cache planner, and a GPU-driven I/O engine. The disaggregated SSD pool stores complete KV histories striped in 4 KiB blocks across NVMe SSDs on serving and storage nodes, accessed uniformly over RDMA (via RNIC loopback for local SSDs) so KV placement is decoupled from the consuming GPU. Host DRAM is not a KV tier: storage endpoints expose only registered NVMe queues, doorbells, and bounded staging slots, requiring no per-I/O CPU work at either endpoint.
+
+MFlashKV 将 KV 分布在两级存储中 (图 6). 每块推理 GPU 的 HBM 存放模型权重, 运行时缓冲区, 活跃会话的全部压缩索引键, 固定驻留的注意力汇聚块和局部 KV 块, 以及所有卸载层和请求共享的全局缓存池. 每个卸载层都由 GPU 上的三个模块驱动, 分别是训练好的前瞻索引器, MFlashKV 缓存规划器和 GPU 驱动的 I/O 引擎. 独立 SSD 池保存完整历史 KV, 以 4 KiB 为单位条带化分布在推理节点和存储节点的 NVMe SSD 上. 所有访问统一走 RDMA, 本地 SSD 经 RDMA 网卡回环访问, KV 的放置与使用它的 GPU 解耦. 主机 DRAM 不充当 KV 存储层. 存储端只开放已注册的 NVMe 队列, 门铃和数量有限的暂存槽, 两端 CPU 均无须逐条处理 I/O.
+
+Under prefill-decode disaggregation, the two phases use this hierarchy according to their concurrency and access patterns. Prefill is compute-bound and admits far fewer concurrent requests than decode, so active prefill requests fit their full KV in HBM: when a turn arrives, the runtime looks up its cached prefix and uses the I/O engine to load historical KV and compressed index keys asynchronously from the SSD pool into prefill HBM before execution, then asynchronously offloads newly generated KV and index entries back to the SSD pool afterward while warming the decode cache with tail selections over RDMA (Section 6.3). Decode, by contrast, batches many concurrent requests per GPU and selects historical blocks dynamically at every step; decode nodes therefore never migrate full histories, keeping only each session's compressed index and a bounded cached working set in HBM while fetching misses per layer. Completed decode KV blocks are written back to the SSD pool asynchronously (Section 7.2); when a session pauses, its HBM state is reclaimed once backing writes complete, allowing later turns to resume on any node.
+
+预填充和解码分开部署后, 两个阶段根据各自的并发度和访问模式使用这两级存储. 预填充受算力限制, 并发请求远少于解码, 活跃请求的全部 KV 能放入 HBM. 新一轮请求到达时, 运行时查找已缓存的前缀, 在执行前通过 I/O 引擎把历史 KV 和压缩索引键从 SSD 池异步载入预填充 GPU 的 HBM. 执行后将新生成的 KV 和索引条目异步写回 SSD 池, 同时通过 RDMA 用尾部选块结果预热解码缓存 (第 6.3 节). 解码时每块 GPU 将大量并发请求组成一批, 每步动态选择历史块. 解码节点无须迁移整段历史, 只在 HBM 保留各会话的压缩索引和有限的工作集, 逐层取回缺失块. 解码中填满的 KV 块异步写回 SSD 池 (第 7.2 节). 会话暂停后, 一旦写回完成, 系统就回收它占用的 HBM, 后续轮次可以在任意节点继续.
+
+Zooming into a single decode step, Figure 6 traces this per-layer read path for an offloaded decode layer ℓ. ❶Layer ℓ−2's pre-MoE state feeds layer ℓ's trained indexer, which scans the compressed FP4 index in HBM alongside preceding computation. ❷Its Top-kIDs are the model's final selections, requiring no target-layer re-indexing or correction. ❸The cache planner deduplicates these IDs, maps hits to HBM slots, reserves slots for misses, and hands the miss batch to the I/O engine. ❹The engine's submit stage writes read commands to the target NVMe submission queues over RDMA, rings their doorbells, and returns immediately so no polling kernel occupies the GPU while the SSDs read pages into staging. Before layer ℓ runs, the completion stage ❺checks the NVMe completion queues and transfers the 4 KiB pages from ❻the KV staging slots ❼into their reserved HBM slots, after which ❽attention executes.
+
+图 6 追踪了单步解码中第 ℓ 个卸载层的读取路径. ❶ 第 ℓ-2 层进入 MoE 前的状态传给第 ℓ 层训练好的索引器, 后者在前面各层计算时扫描 HBM 中的 FP4 压缩索引. ❷ 输出的 Top-k 编号就是最终选择, 目标层无须重新检索或纠正. ❸ 规划器对编号去重, 把命中的块映射到 HBM 槽位, 给未命中的块预留槽位, 再把缺失块成批交给 I/O 引擎. ❹ 提交阶段经 RDMA 将读命令写入目标 NVMe 提交队列, 写门铃后立即返回. SSD 把页读入暂存区期间, GPU 上没有轮询内核占用资源. 第 ℓ 层运行前, 完成阶段 ❺ 检查 NVMe 完成队列, 将 4 KiB 页从 ❻ KV 暂存槽传入 ❼ 预留的 HBM 槽位, 随后 ❽ 执行注意力计算.
+
+## 4.2 每层时间预算与后文安排 (Per-Layer Time Budget and Roadmap)
+
+Steps ❶-❼stay off the critical path of step ❽when they finish within the computation window opened by 2-layer lookahead. For an offloaded layer ℓ(ℓ≥2), once layer ℓ−2's pre-MoE state is ready, the main path still executes that layer's MoE block and the entire intervening layer ℓ−1 before layer ℓ's attention consumes its KV, providing a time budget Aℓ of
+
+如果步骤 ❶ 至 ❼ 能在两层前瞻留出的计算窗口内完成, 它们就不会进入步骤 ❽ 的关键路径. 对于卸载层 ℓ (ℓ ≥ 2), 从第 ℓ-2 层进入 MoE 前的状态就绪, 到第 ℓ 层注意力使用 KV, 主路径还须执行第 ℓ-2 层的 MoE 模块和完整的第 ℓ-1 层. 因此可用时间 Aℓ 为
+
+<div class="paper-shared">
+
+![equation-1](/assets/images/posts/mflashkv/equation-1.png)
+
+</div>
+
+where TMoE ℓ−2 and Tlayer ℓ−1 denote the execution times of layer ℓ−2's MoE block and the entire layer ℓ−1, respectively. Let Tsel ℓ denote the time of selection and cache planning (❶-❸), and Tfetch ℓ denote the time from SSD read submission through completion into HBM (❹-❼); attention is not delayed if Tsel ℓ + Tfetch ℓ ≤ Aℓ. Assigning each stage its own window yields a simple sufficient schedule:
+
+其中两项分别为第 ℓ-2 层 MoE 模块和整个第 ℓ-1 层的执行时间. 令 Tsel 表示第 ℓ 层选块与缓存规划时间 (❶ 至 ❸), Tfetch 表示从提交 SSD 读请求到数据进入 HBM 的时间 (❹ 至 ❼). 两者之和不超过 Aℓ, 注意力就不会延迟. 为两个阶段各分配一个窗口, 可得到满足要求的一种简单调度.
+
+<div class="paper-shared">
+
+![equation-2](/assets/images/posts/mflashkv/equation-2.png)
+
+</div>
+
+These bounds are sufficient but not necessary, as slack in one stage can absorb overrun in the other.
+
+这些界限是充分条件. 一个阶段的剩余时间可以弥补另一个阶段的超时, 因而并非必要条件.
+
+The next three sections detail each term of this budget: Section 5 covers lookahead selection, index compression, and the page-aligned KV layout to open Aℓ, bound Tsel ℓ, and eliminate sub-page read amplification in Tfetch ℓ ; Section 6 presents the global cache planner and prefill warm-up (miss count in Tfetch ℓ ); and Section 7 describes the GPU-driven cross-node I/O engine (per-batch read cost in Tfetch ℓ ). The budget governs performance rather than correctness: attention waits on a readiness dependency, so a late read delays execution without ever dropping selected blocks.
+
+接下来三节逐项讨论这笔预算. 第 5 节介绍前瞻选择, 索引压缩和页对齐 KV 布局, 分别用于开辟 Aℓ, 限制选块耗时和消除取数时的亚页读放大. 第 6 节介绍全局缓存规划器和预填充预热, 决定取数阶段的未命中数. 第 7 节介绍 GPU 驱动的跨节点 I/O 引擎, 决定每批读取成本. 时间预算只影响性能. 注意力有数据就绪依赖, 读取迟到只会延迟执行, 不会丢弃选中的块.
+
+# 5. 前瞻选择与时间窗口 (Lookahead Selection: Creating the Window)
+
+Training-free speculation misses selected blocks, while consuming an unadapted early selection directly impairs retrieval; earlier residuals nevertheless remain similar to target-layer states (Observation 3). MFlashKV therefore changes the model so each offloaded layer's actual read set is known 1.5 layers before attention consumes it, opening the interval Aℓ of Equation 1. Two further model-side choices make this interval usable: a compressed index keeps selection within the source MoE block, and a page-sized KV block makes each miss a single SSD read. We focus on the model-storage interface below; full architectural derivations and training ablations are detailed in MSA2 (Lai et al. 2026a).
+
+免训练的推测会漏掉选中的块, 直接使用未经适配的提前选择结果又会损害检索能力. 不过, 较早的残差仍与目标层状态相似 (观察 3). 因此 MFlashKV 修改模型, 让每个卸载层在注意力使用数据前约 1.5 层就确定实际读集, 留出式 (1) 中的时间 Aℓ. 模型侧还有两项设计使这段时间够用. 压缩索引让选择在源层 MoE 模块内完成, 页大小的 KV 块让每次未命中只需读一次 SSD. 下文着重讨论模型与存储的接口, 完整架构推导和训练消融见 MSA2 (Lai 等, 2026a).
+
+## 5.1 学习提前确定实际读集 (Learning the Actual Read Set Early)
+
+<div class="paper-shared">
+
+![figure-7](/assets/images/posts/mflashkv/figure-7.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 7: 2-layer lookahead. Layer ℓ's indexer re-normalizes layer ℓ−2's detached pre-MoE residual. Attention directly uses the resulting Top-k set. Selected historical blocks are cached or prefetched. Layer ℓ produces local KV, including new tokens' KV, in HBM. The KL edge is training-only.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 7: 两层前瞻. 第 ℓ 层索引器对第 ℓ-2 层进入 MoE 前已截断梯度的残差重新归一化. 注意力直接使用得到的 Top-k 集合. 选中的历史块来自缓存或预取. 第 ℓ 层在 HBM 中生成局部 KV, 包括新 token 的 KV. KL 连线仅用于训练.</span>
+
+</div>
+
+For layer ℓ, let xpre ℓ−2 denote the residual state after layer ℓ−2's attention and before its MoE block. MFlashKV routes this state to layer ℓ's Index Branch (Figure 7):
+
+对第 ℓ 层, 记第 ℓ-2 层注意力之后, MoE 模块之前的残差状态为 xᵖʳᵉℓ₋₂. MFlashKV 将其送入第 ℓ 层的索引分支 (图 7).
+
+<div class="paper-shared">
+
+![equation-3](/assets/images/posts/mflashkv/equation-3.png)
+
+</div>
+
+Here sg(·) is the stop-gradient operator that detaches the early residual before RMSNorm; fQ ℓ and fK ℓ re-normalize this detached residual with layer ℓ's attention-input RMSNorm parameters and apply layer ℓ's index projections and positional encoding to produce the current token's index queries qidx ℓ and uncompressed index key kidx ℓ, without reusing layer ℓ−2's normalized state, query, or block IDs. Projecting both qidx ℓ and kidx ℓ from xpre ℓ−2 keeps the early queries and cached index keys in a shared representation space. ¯Kidx ℓ denotes the compressed index keys accumulated from prior tokens' kidx ℓ (Section 5.3). Specifically, the Index Branch uses HI= 16 index query heads and a single shared index key head of dimension didx = 128, and TopKBlocks(·, ·) scores each 16-token candidate block via an exp-free maximum dot-product similarity over its HI heads and compressed keys to return the set Iℓ of Top-k block IDs (k = 128). Only the Index Branch moves to the early state; a token's Main Branch KV is still computed from layer ℓ's own input xℓ when layer ℓ runs.
+
+这里 sg(·) 是停止梯度算子, 在 RMSNorm 前截断早期残差的梯度. 两个映射函数使用第 ℓ 层注意力输入的 RMSNorm 参数对该残差重新归一化, 再应用第 ℓ 层的索引投影和位置编码, 得到当前 token 的索引查询和未压缩索引键. 整个过程无须复用第 ℓ-2 层已归一化的状态, 查询或块编号. 查询和键都从同一早期残差投影得到, 使提前生成的查询与缓存的索引键处在同一表示空间. 式中带横线的 K 表示由此前各 token 的索引键累积得到的压缩索引键 (第 5.3 节). 索引分支有 16 个索引查询头和一个共享的 128 维索引键头. TopKBlocks 对每个含 16 个 token 的候选块, 在各查询头和压缩键上取点积相似度的最大值作为分数, 无须计算指数, 返回前 k 个块编号的集合 Iℓ (k = 128). 只有索引分支改用早期状态. 主分支仍在第 ℓ 层执行时用本层输入 xℓ 计算 token 的 KV.
+
+Attention consumes Iℓ without a second selection pass, so prefetched and consumed selections always agree and no corrective read ever enters the critical path; preserving task quality requires adaptation (Section 5.5). Prefetching concerns only the historical blocks in Iℓ that are absent from HBM; pinned sink and local blocks, including newly generated tokens, remain resident in HBM (Section 5.4).
+
+注意力直接使用 Iℓ, 无须第二遍选择, 因此预取和实际使用的选择始终一致, 补读不会进入关键路径. 保持任务质量需要训练适配 (第 5.5 节). 预取只涉及 Iℓ 中尚未驻留 HBM 的历史块. 汇聚块和局部块固定在 HBM 中, 包括新生成的 token (第 5.4 节).
+
+## 5.2 选块与取数的调度 (Scheduling Selection and Fetching)
+
+<div class="paper-shared">
+
+![figure-8](/assets/images/posts/mflashkv/figure-8.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 8: Offloaded-layer schedule. Layer ℓ's indexer overlaps layer ℓ−2's MoE block. KV reads overlap layer ℓ−1 and finish before layer ℓ's attention. Hatched boxes mark all-to-all communication when experts are parallelized across GPUs, and faded boxes mark neighboring layers.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 8: 卸载层调度. 第 ℓ 层索引器与第 ℓ-2 层 MoE 模块重叠运行. KV 读取与第 ℓ-1 层重叠, 在第 ℓ 层注意力开始前完成. 斜线框表示跨 GPU 专家并行时的全互换通信, 浅色框表示相邻层.</span>
+
+</div>
+
+Figure 8 shows how the two windows of Equation 2 map onto execution. The indexer runs on a side stream as soon as xpre ℓ−2 is available, concurrently with the source layer's MoE block; when experts are parallelized across GPUs, it fills the block's all-to-all phases, during which the GPU's compute units would otherwise sit idle. Once selection and planning finish, the I/O engine issues the misses, layer ℓ−1 proceeds while the reads are in flight, and finish collects them before layer ℓ begins (Section 7.2). This pre-MoE tap point balances scheduling slack against representation drift. Taking the pre-attention state of layer ℓ−1 (1-A) would run the indexer alongside layer ℓ−1's attention without an MoE all-to-all gap and force selection and remote fetches to share a single layer, whereas moving further back to layer ℓ−2's pre-attention state (2-A) adds another attention block of drift without improving the schedule. Starting from layer ℓ−2's pre-MoE state (2-M) aligns selection with layer ℓ−2's MoE communication while reserving all of layer ℓ−1 for remote KV fetching.
+
+图 8 展示了式 (2) 的两个窗口如何对应实际执行. 第 ℓ-2 层进入 MoE 前的状态一就绪, 索引器就在辅助流上与源层 MoE 模块并发执行. 专家跨 GPU 并行时, 它利用全互换通信期间原本会闲置的计算单元. 选择和规划结束后, I/O 引擎发出缺失块读请求. 读取期间第 ℓ-1 层继续执行, 第 ℓ 层开始前由 finish 收取结果 (第 7.2 节). 在 MoE 前取状态兼顾了调度余量和表示漂移. 若取第 ℓ-1 层注意力前的状态 (1-A), 索引器会和该层注意力并行, 没有 MoE 全互换的空档, 选块和远程取数还要挤在一层内. 若再往前取第 ℓ-2 层注意力前的状态 (2-A), 表示漂移多了一个注意力模块的距离, 调度却没有改善. 取第 ℓ-2 层 MoE 前的状态 (2-M), 既能让选块与该层 MoE 通信重叠, 又能留出完整的第 ℓ-1 层读取远端 KV.
+
+Layers without a window. Layers 0 and 1 have no source two layers earlier; they index from their own inputs and keep their KV in HBM. Layers 2-5 draw their lookahead state from MiniMax-M4's four dense layers (layers 0-3), which in our expert-parallel deployment have no all-to-all phase for the indexer to fill, and layers 2-4 likewise overlap their KV fetches with a shorter preceding dense layer; they are still served from SSDs like all later layers, introducing only minor read stalls at small batches that vanish as batch size grows (Section 8.2).
+
+**缺少窗口的层.** 第 0 和第 1 层找不到提前两层的来源, 使用自身输入检索, KV 保留在 HBM 中. 第 2 至 5 层从 MiniMax-M4 的四个稠密层 (第 0 至 3 层) 取得前瞻状态. 在我们的专家并行部署中, 这些层没有全互换阶段可供索引器利用. 第 2 至 4 层读取 KV 时, 能与之重叠的前一稠密层也较短. 这些层仍和后续层一样从 SSD 取数, 小批量时只引起少量等待, 批量增大后等待消失 (第 8.2 节).
+
+Prefill execution. Because prefill holds each active request's matched prefix KV and compressed index in HBM (Section 4.1), it omits Figure 8's per-layer issue/finish fetch path. Instead, each offloaded layer runs the same adapted two-layer lookahead selector directly in HBM, preserving train-prefill-decode consistency while generating compressed index keys for new tokens (Section 5.3) and recording tail Top-k selections for decode warm-up (Section 6.3).
+
+**预填充执行.** 预填充将每个活跃请求匹配到的前缀 KV 和压缩索引保存在 HBM (第 4.1 节), 因此省去了图 8 中逐层执行的 issue 和 finish 取数路径. 各卸载层直接在 HBM 上运行相同的, 适配过的两层前瞻选择器, 保持训练, 预填充和解码一致. 同时为新 token 生成压缩索引键 (第 5.3 节), 记录尾部 Top-k 结果供解码预热 (第 6.3 节).
+
+## 5.3 在窗口内完成选择 (Keeping Selection Within Its Window)
+
+Lookahead moves selection off the decode attention path only if the index scan fits within the source MoE block (Tsel ℓ ≤ TMoE ℓ−2 in Equation 2). However, an uncompressed scan grows linearly with history while the MoE block's duration stays fixed, so at long contexts it overruns the MoE interval and eats into the fetch window (Observation 2). MFlashKV therefore compresses the index to shorten the scan itself, which also reduces HBM index-scan overhead during long-context prefill.
+
+只有索引扫描能在源层 MoE 模块内完成 (式 (2) 的第一个不等式), 前瞻才能把选择移出解码注意力的关键路径. 未压缩扫描耗时随历史长度线性增长, MoE 模块耗时却保持固定. 长上下文下扫描超出 MoE 时段, 挤占取数窗口 (观察 2). 因此 MFlashKV 压缩索引以缩短扫描, 同时减少长上下文预填充时在 HBM 上扫描索引的开销.
+
+Learned pooling shortens the scan. Uniform 4× AvgPool dilutes high-scoring keys and collapses retrieval (Observation 2). MFlashKV instead applies Softmax Pool, which summarizes each nonoverlapping window i of four consecutive didx-dimensional index keys (didx = 128) using a per-layer learnable probe ˆqℓ∈ℝdidx (Section 5.5). Omitting the layer and idx sub/superscripts for brevity, let k4i+j∈ℝdidx (j∈{0, 1, 2, 3}) be the j-th raw index key in window i; its pooled key ¯ki and normalized pooling weights wij (with softmaxⱼ taken over j∈{0, 1, 2, 3}) are:
+
+**用可学习池化缩短扫描.** 均匀四倍 AvgPool 会稀释高分键, 导致检索能力大幅下降 (观察 2). MFlashKV 改用 Softmax Pool. 每层有一个可学习的 128 维探针向量 (第 5.5 节), 每四个连续的 128 维索引键构成一个互不重叠的窗口 i, 由探针汇总. 为简洁起见, 省略层号和索引上下标. 令 k₄ᵢ₊ⱼ 为窗口 i 中第 j 个原始索引键, j 取 0, 1, 2, 3. 池化键与归一化权重如下, softmax 沿 j 计算.
+
+<div class="paper-shared">
+
+![equation-4](/assets/images/posts/mflashkv/equation-4.png)
+
+</div>
+
+Through a single local dot-product softmax, the query-aligned probe assigns higher weights to salient keys so they dominate their pooled representative (Figure 9, top). Each 16-token block yields four stored pooled keys, preserving block boundaries while reducing scan length and key count fourfold. During decoding, newly generated tokens reside in the pinned tail block until four consecutive tokens accumulate, at which point Softmax Pool compresses them into one entry appended to ¯Kidx ℓ. The shortened scan can thus be hidden behind the source MoE block, satisfying the selection window of Equation 2.
+
+通过一次局部点积和 softmax 运算, 与查询对齐的探针赋予显著的键更高权重, 使它们主导池化结果 (图 9 上部). 每个含 16 个 token 的块存储四个池化键, 保留块边界, 扫描长度和键数都减为四分之一. 解码时新生成的 token 留在固定驻留的尾块中, 每积累四个连续 token, Softmax Pool 就把它们压成一个条目追加到压缩索引中. 缩短后的扫描能被源层 MoE 模块掩盖, 满足式 (2) 的选择窗口要求.
+
+Low-bit keys shrink each scored key. Quantizing native FP16 index keys from 256 B to FP4 still leaves 72 B per token and layer once 8 B of scales are included (Observation 2). Combining FP4 storage with 4× Softmax Pool amortizes each 72 B pooled key across four tokens, bringing the index footprint down to 18 B per token and layer. Across a 16-token block, this shrinks index storage from 4,096 B in FP16 to 288 B, a 14.2× overall reduction and a 4× reduction over uncompressed FP4 keys (Figure 9, top). The scan thus touches a quarter as many keys and fewer bytes per key. Once compressed, the full index keys of active sessions stay resident in HBM, so selection never reads them from SSDs, avoiding I/O latency that the selection window could not hide.
+
+**降低每个参与打分的键的位宽.** 原生 FP16 索引键为 256 B, 量化到 FP4 后计入 8 B 缩放因子, 每层每个 token 仍需 72 B (观察 2). 结合 FP4 和四倍 Softmax Pool, 四个 token 分摊一个 72 B 的池化键, 每层每个 token 仅需 18 B. 对含 16 个 token 的块, 索引从 FP16 的 4096 B 减至 288 B, 总压缩比为 14.2 倍, 相对未池化的 FP4 键也缩小了四倍 (图 9 上部). 扫描只需访问四分之一的键, 每个键的字节数也更少. 压缩后活跃会话的完整索引键常驻 HBM, 选择过程无须从 SSD 读取索引, 避开了选择窗口无法掩盖的 I/O 延迟.
+
+## 5.4 一个选中块对应一次 SSD 读取 (One Selected Block, One SSD Read)
+
+<div class="paper-shared">
+
+![figure-9](/assets/images/posts/mflashkv/figure-9.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 9: One 16-token block on the read path. The pooled index selects blocks from HBM; a selected block missing from HBM costs one 4 KiB read.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 9: 读取路径中一个含 16 个 token 的块. 驻留 HBM 的池化索引用于选块. 每个未在 HBM 命中的选中块只需一次 4 KiB 读取.</span>
+
+</div>
+
+The fetch window must absorb every miss, so the unit of selection should be exactly the unit that SSDs serve efficiently. A 2 KiB read and a 4 KiB read take nearly the same time (Observation 1), which favors filling a page with useful KV while avoiding coarse extents that fetch unselected neighbors.
+
+取数窗口必须容纳所有未命中读取, 因而选择单位应当与 SSD 能高效提供的单位完全一致. 读取 2 KiB 和 4 KiB 耗时几乎相同 (观察 1), 因此应让有效 KV 填满整页, 同时避免区间过大, 把未选中的相邻块也读进来.
+
+Shared keys and values. The Main Branch adopts a shared-KV MQA architecture in which all 128 query heads share a single 256-dimensional stored vector per token: RoPE is applied to the first 64 dimensions for the key, while the remaining 192 rotation-free dimensions are reused directly as the value without separate storage or inverse rotation (Figure 9, bottom).
+
+**键值共享.** 主分支采用共享 KV 的多查询注意力 (MQA). 每个 token 只存一个 256 维向量, 由全部 128 个查询头共享. 键的前 64 维应用旋转位置编码 (RoPE), 其余 192 维未经旋转, 直接复用为值, 无须单独存储或逆旋转 (图 9 下部).
+
+Page-aligned payloads. With FP8 storage, a 16-token block occupies 16 × 256 = 4,096 bytes, and the model, the cache, and the transport use the same unit: one missing block is one aligned 4 KiB SSD read and one HBM slot (Figure 9, bottom). The sink and local blocks, including the partially filled tail block, stay pinned in HBM, so only selected historical blocks can miss. The small unit does not sacrifice reuse: the sparse kernel streams each query's selected blocks through on-chip memory, so all 128 heads reuse every loaded block.
+
+**按页对齐的数据.** 使用 FP8 存储时, 一个块占 16 × 256 = 4096 字节. 模型, 缓存和传输使用同一单位, 一个缺失块对应一次对齐的 4 KiB SSD 读取和一个 HBM 槽位 (图 9 下部). 汇聚块和局部块固定在 HBM, 包括尚未填满的尾块, 因此只有选中的历史块可能未命中. 小粒度不会牺牲复用率. 稀疏内核将各查询选中的块流式送入片上内存, 全部 128 个头都能复用加载的每个块.
+
+## 5.5 模型训练与适配 (Training and Adapting the Model)
+
+Lookahead alters the indexer's input distribution and index compression reduces its candidate keys, yet neither modification requires training MiniMax-M4 from scratch. Instead, we adapt an intermediate checkpoint via continued training in two stages - first enabling 2-layer lookahead and then enabling 4× Softmax Pool - while retaining existing optimizer states and learning-rate schedules. Section 8.4 evaluates training-free sensitivity, adaptation recovery, and post-SFT downstream quality.
+
+前瞻改变索引器的输入分布, 索引压缩减少候选键, 但两者都无须从头训练 MiniMax-M4. 我们保留原有优化器状态和学习率调度, 从中间检查点分两个阶段继续训练, 先启用两层前瞻, 再启用四倍 Softmax Pool. 第 8.4 节评估免训练时的敏感性, 适配后的恢复情况和监督微调 (SFT) 后的下游质量.
+
+Lookahead adaptation and gradient isolation. Each offloaded layer ℓ detaches the pre-MoE residual state xpre ℓ−2 before feeding it through layer ℓ's shared attention-input RMSNorm into the Index Branch (Equation 3, Figure 7). During training, the Index Branch loss likewise produces no gradients with respect to layer ℓ's shared RMSNorm weights, keeping all indexer updates confined to the Index Branch without perturbing the Main Branch backbone. To recover block-selection accuracy under lookahead, the Index Branch uses a training-only KL divergence loss that aligns its multi-head scoring distribution over selected tokens with the detached, group-averaged attention distribution of the Main Branch (see Lai et al. (2026a) for cross-head scale alignment and the full objective).
+
+**前瞻适配与梯度隔离.** 每个卸载层 ℓ 先截断第 ℓ-2 层 MoE 前残差的梯度, 再经第 ℓ 层共享的注意力输入 RMSNorm 送入索引分支 (式 (3), 图 7). 训练时索引分支损失也不会对本层共享的 RMSNorm 权重产生梯度, 让所有索引器更新都局限在索引分支, 避免干扰主分支骨干网络. 为恢复前瞻下的选块精度, 索引分支使用仅在训练时启用的 KL 散度损失, 把选中 token 上的多头打分分布与主分支截断梯度后按组平均的注意力分布对齐. 跨头尺度对齐和完整目标函数见 Lai 等 (2026a).
+
+Learned index compression. For 4× Softmax Pool (Equation 4, Figure 9, top), we initialize the learnable probe ˆqℓ offline to the calibration mean of index queries across tokens and index heads so that initial pooling weights align with expected query sensitivity, and then jointly optimize ˆqℓ with the Index Branch under a window-level KL distillation loss. Specifically, to construct the window-level supervision target, the detached Main Branch teacher first computes its token-level group-averaged attention probabilities and then sums the probabilities of the four tokens within each pooling window. The compressed Index Branch scores the corresponding pooled keys ¯kito form its window-level student distribution, and the KL divergence loss aligns this compressed student distribution with the window-summed teacher distribution. Finally, because four-token pooling inside the local block containing the current query can aggregate keys from future positions, this local block is excluded from both the teacher and student KL targets to preserve causality.
+
+**可学习的索引压缩.** 四倍 Softmax Pool (式 (4), 图 9 上部) 的探针初值取离线校准时跨 token 和索引头的索引查询均值, 使初始池化权重符合预期查询敏感度. 随后用窗口级 KL 蒸馏损失联合优化探针与索引分支. 为构造窗口级监督目标, 截断梯度的主分支教师先计算按组平均的逐 token 注意力概率, 再将每个池化窗口内四个 token 的概率相加. 压缩索引分支对相应池化键打分, 形成窗口级学生分布. KL 散度损失让它与教师按窗口求和后的分布对齐. 当前查询所在局部块内的四 token 池化可能混入未来位置的键, 因此教师和学生的 KL 目标都排除这个局部块, 以保持因果性.
+
+# 6. MFlashKV 缓存规划器 (MFlashKV Cache Planner)
+
+Lookahead sets when a layer's reads may start, but the fetch window of Equation 2 stays one layer long at every context length. The planner therefore pursues two goals: a higher average hit rate, which cuts total SSD traffic, and a higher hit rate in the worst layer, whose misses, summed over the GPU's batch, must still fit in one window. We count each selected historical block once: a request's hit rate for a layer and step is the fraction of its distinct Top-k blocks, merged across its speculative query tokens, that are already in HBM.
+
+前瞻决定每层最早何时可以读取, 但无论上下文多长, 式 (2) 的取数窗口始终只有一层. 因此规划器有两个目标. 提高平均命中率以减少 SSD 总流量, 提高最差层的命中率以便 GPU 整批请求在该层的未命中读取仍能装进一个窗口. 每个选中历史块只计一次. 对一个请求的一层和一步, 先合并各推测查询 token 的 Top-k 块并去重, 其中已在 HBM 中的比例就是命中率.
+
+## 6.1 提高平均命中率和最差层命中率 (Raising Mean and Worst-Layer Hits)
+
+Selections repeat within and across steps. We replay per-layer Top-k selections from 1,533 production decode traces of MFlashKV (64K-512K+ token histories). Eight speculative query tokens, each selecting 128 blocks, give each request 1,024 block selections per layer and step, yet on average these land on only 294-311 distinct blocks across history lengths from 64K to beyond 512K. The next step reselects about two-thirds of them. A small, slowly changing working set thus lets a bounded HBM cache absorb most reads.
+
+**同一步内和相邻步骤间的选择都会重复.** 我们回放了 1533 条 MFlashKV 生产解码记录中的逐层 Top-k 选择, 历史长度从 64K 到 512K 以上. 八个推测查询 token 各选 128 块, 每个请求每层每步共选 1024 次, 但各历史长度下平均只涉及 294 至 311 个不同的块. 下一步又会选中其中约三分之二. 工作集小且变化慢, 有限的 HBM 缓存就能承接大部分读取.
+
+Misses are skewed across layers and requests. Let the quota Qbe a request's average cache share per layer, in tokens. With isolated partitions per request and layer at Q = 32K, the worst layer misses about twice as often as the average and six times as often as the coldest. The worst layers form two valleys in Figure 10, layers 5-8 (L5-L8) and layer 64 (L64), and which is deeper shifts with Qand context length. Requests are uneven too: new or short requests leave part of their partitions idle while long ones thrash.
+
+**未命中在层和请求之间分布不均.** 用 Q 表示每个请求每层平均分得的缓存配额, 单位为 token. 在 Q = 32K 且每个请求每层独立分区时, 最差层的未命中频率约为平均值的两倍, 最冷层的六倍. 图 10 中两个低谷分别位于第 5 至 8 层 (L5-L8) 和第 64 层 (L64), 哪个更深随 Q 和上下文长度变化. 请求也不均衡, 新请求和短请求的分区部分闲置, 长请求却频繁置换.
+
+Pooling scopes. Replaying 64 concurrent mixed-length requests (replacing each as it finishes), we compare four exact-LRU scopes of equal total capacity: per-request per-layer (isolated partitions), cross-request per-layer, per-request cross-layer, and global (one pool for all requests and layers). A cache that never evicts bounds any on-demand policy.
+
+**共享范围.** 我们回放 64 个并发的混合长度请求, 每结束一个就补入一个, 在总容量相同的条件下比较四种精确 LRU 共享范围, 即每请求每层独立分区, 每层跨请求共享, 每请求跨层共享, 以及所有层和请求共用一个全局池. 永不淘汰的缓存给出了按需加载策略的命中率上限.
+
+<div class="paper-shared">
+
+![figure-10](/assets/images/posts/mflashkv/figure-10.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 10: Per-layer hit rate under four exact-LRU pooling scopes and an infinite cache at Q = 32K tokens per request per layer (64 concurrent mixed-length requests past decode step 40, mean of three request orders; legend shows mean hit rates). At Q≥48K, the global pool matches the infinite cache.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 10: 每请求每层 Q = 32K 个 token 时, 四种精确 LRU 共享范围及无限缓存的逐层命中率. 并发运行 64 个混合长度请求, 统计解码第 40 步以后, 取三种请求顺序的均值. 图例为平均命中率. Q ≥ 48K 时全局池与无限缓存相当.</span>
+
+</div>
+
+Figure 10 shows that the two single-axis scopes fix different problems. Cross-request pooling moves idle slots from new and short requests to long ones and raises the average hit rate more than cross-layer pooling, but concurrent requests share the same hot layers, so the valleys barely move. Cross-layer pooling lifts the valleys by moving slots from cold to hot layers, but strands other requests' idle slots. The global pool does both: its worst layer rises from 85.2% to 89.3%. Summed over all 64 active requests, the busiest layer of a step reads 3.1K blocks on average (4.3K at P99), 30% fewer than isolated partitions and fewer than isolated partitions read with twice the HBM. Cross-layer pooling supplies most of this drop (24%); pooling across requests adds the rest and 1.2 percentage points of average hit rate. The remaining valley is not a capacity problem: even an infinite cache bottoms out at 91.5% in L5-L8 due to first-touch misses that only preloading can remove (Section 6.3), and the fetch window must absorb them.
+
+图 10 表明, 沿单一维度共享解决的是不同问题. 跨请求共享把新请求和短请求的空闲槽位调给长请求, 平均命中率提升比跨层共享更大. 但并发请求的热点层相同, 低谷几乎不变. 跨层共享把槽位从冷层调到热层, 抬高低谷, 却用不上其他请求的空闲槽位. 全局池兼顾两者, 最差层命中率从 85.2% 升至 89.3%. 汇总全部 64 个活跃请求, 每步最忙的一层平均读取 3.1K 块 (P99 为 4.3K), 比独立分区少 30%, 甚至少于 HBM 容量翻倍的独立分区. 跨层共享贡献了其中大部分降幅 (24%), 跨请求共享贡献其余降幅并将平均命中率提高 1.2 个百分点. 剩余低谷与容量无关. 即使缓存无限, L5-L8 仍因首次访问未命中低至 91.5%. 只有预加载能消除这类未命中 (第 6.3 节), 其余都得由取数窗口容纳.
+
+Design: one exact-LRU pool per GPU. MFlashKV places all HBM left on a decode GPU after weights, runtime buffers, the compressed index, and layers 0-1's KV into one exact-LRU pool shared by all offloaded layers and requests, with no partitions. The payoff is capacity rather than latency: cutting the quota over fivefold raises step time by at most 1.7%, and the global pool reads 1-10% less than per-request pools (request-local in Section 8.3). One pool also needs no partition sizing as requests arrive and leave, and requests sharing a prefix share its cached blocks, a gain the replay omits.
+
+**每块 GPU 一个精确 LRU 池.** 解码 GPU 扣除权重, 运行时缓冲区, 压缩索引和第 0 至 1 层 KV 后, 剩余 HBM 全部构成一个无分区的精确 LRU 池, 由所有卸载层和请求共享. 收益主要体现在容量上. 配额缩小五倍以上, 单步耗时最多增加 1.7%. 全局池比每请求独立池 (第 8.3 节的请求局部策略) 少读 1% 至 10%. 请求进出时也无须调整分区大小, 共享前缀的请求可以共用缓存块, 回放尚未计入这项收益.
+
+## 6.2 单层规划 (Planning One Layer)
+
+For each offloaded layer, the planner turns the batch's selections into a block table for attention, write locations for new tokens, and a miss list for the I/O engine (Figure 6, step ❸). Exactness is what makes eviction safe without per-slot pins (below), but a per-slot linked list over millions of slots is pointer chasing. MFlashKV instead keeps slots in a list of 256-slot descriptors held in cold-to-hot order. A plan moves a layer's hits to the hot end and claims cold slots for its misses in parallel, keeping recency exact across plans. Descriptors left sparse are compacted into a second buffer, which then becomes the live order. Each cached block records its history's generation; freeing a history increments that counter, invalidating all its blocks in O(1) as their slots age out at the cold end.
+
+每个卸载层的规划器把整批选择转换为注意力块表, 新 token 的写入位置和 I/O 引擎的未命中列表 (图 6 步骤 ❸). 精确的访问顺序使淘汰时无须逐槽固定, 但为数百万槽位各建链表节点会导致大量指针追踪. MFlashKV 用每个覆盖 256 个槽位的描述符组成列表, 从冷到热排列. 每次规划并行地将本层命中项移至热端, 为未命中项从冷端领取槽位, 保持各次规划之间精确的新旧顺序. 稀疏的描述符压实到第二个缓冲区, 再以该缓冲区作为当前顺序. 每个缓存块记录所属历史的代号. 释放历史时递增代号就能以 O(1) 使全部块失效, 槽位逐渐移到冷端后回收.
+
+Planning runs in three GPU stages. Resolve deduplicates selections across speculative query tokens and across requests sharing a prefix. Access serves pinned blocks directly and, in one parallel pass, moves hits to the hot end and claims a cold slot for every miss. Emit writes the block table and one storage read per distinct miss. The I/O engine thus never chooses a cache slot, and finish moves each page from staging into its reserved slot (Figure 6, steps ❻-❼). A ring of three block tables - one executing and up to two planned ahead - keeps planning inside the serving device execution graph (Section 7.2).
+
+**规划分三个 GPU 阶段.** Resolve 对各推测查询 token 及共享前缀的请求所选的块去重. Access 直接提供固定块, 并在一次并行处理中把命中项移向热端, 为每个未命中项从冷端取一个槽位. Emit 输出块表, 为每个不同的缺失块生成一次存储读取. I/O 引擎无须选择缓存槽位, finish 将各页从暂存区搬入预留槽位 (图 6 步骤 ❻ 至 ❼). 三张块表组成环形缓冲区, 一张正在执行, 最多两张提前规划, 使规划能留在推理设备执行图中 (第 7.2 节).
+
+The planner runs on a side stream beside layer ℓ−2's MoE once layer ℓ's Top-k is ready, so its cost counts toward Tsel ℓ. Plans run in consumption order, so at most two planned layers await attention. Sink and local blocks, blocks awaiting writeback, and slots lent to warm-up (Section 6.3) leave the LRU chain until released. Blocks being read or awaiting attention stay in the chain, protected by exact recency order: each plan moves its blocks to the hot end, and the pool reserves room for two layers' worst-case working sets, so cold-end eviction cannot reach them and needs no per-slot check.
+
+第 ℓ 层 Top-k 就绪后, 规划器在辅助流上与第 ℓ-2 层 MoE 并行运行, 因此耗时计入选择时间. 规划顺序与消费顺序相同, 最多两层规划完成后等候注意力使用. 汇聚块和局部块, 等待写回的块以及借给预热的槽位 (第 6.3 节) 在释放前暂时移出 LRU 链. 正在读取或等待注意力使用的块仍在链中, 由精确的新旧顺序保护. 每次规划都把用到的块移至热端, 池中为两层最坏情况下的工作集预留空间, 冷端淘汰触及不到这些块, 无须逐槽检查.
+
+## 6.3 用预填充预热缓存 (Warming the Cache from Prefill)
+
+Cold start. A request arriving from prefill starts with a cold decode cache: its first decode step misses every selected historical block and reads about 12× as much as a steady-state step at Q = 32K. The hit rate jumps on step 2 but then climbs slowly and still trails steady state after 20 steps (Figure 11(a)). Decode lengths vary widely and many turns are short, so the per-request average hit rate over a turn is only 81.6%, versus 91.5% in steady state.
+
+**冷启动.** 请求从预填充转入解码时缓存为空. 第一步所有选中的历史块都未命中, Q = 32K 时读取量约为稳态单步的 12 倍. 第二步命中率跃升, 此后缓慢上升, 20 步后仍低于稳态 (图 11a). 解码长度差异很大, 许多轮次很短, 因此按请求统计的整轮平均命中率只有 81.6%, 稳态则为 91.5%.
+
+<div class="paper-shared">
+
+![figure-11](/assets/images/posts/mflashkv/figure-11.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 11: Cache warm-up at Q = 32K, each request replayed alone with isolated partitions; preloads are capped at 2,048 blocks (8 MiB) per layer (544 MiB per request across 68 layers). (a) Hit rate over the first 20 decode steps (requests with ≥60 steps). (b) Step-1 hit rate versus preload volume across all requests; Top-k union points vary the trailing prefill tokens x from 1 to 1,024.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 11: Q = 32K 时的缓存预热. 每个请求单独回放, 使用独立分区. 每层最多预装 2048 块 (8 MiB), 68 层合计每请求 544 MiB. (a) 至少解码 60 步的请求在前 20 步的命中率. (b) 所有请求第一步命中率与预装量的关系. Top-k 并集各点对应预填充末尾 1 至 1024 个 token.</span>
+
+</div>
+
+Warm-up strategies. We compare three ways to seed a Q = 32K cache before step 1 against no warm-up, capping every preload at the 2,048-block per-layer quota (544 MiB): random historical blocks, the most recent contiguous KV, and the union of blocks selected by prefill's last xtokens. Random blocks barely help (18% on step 1 even when filling the entire cache). Recent KV helps more but fades as context grows: a 16K-token tail hits 40% at step 1 for 128K-192K histories but drops to 30% beyond 512K, and filling all 32K tokens reaches only 49%. Prefill's own selections find salient blocks wherever they lie: at about the same preload volume as 16K recent KV, the 64-token union doubles the step-1 hit rate to 74% (staying above 71% past 512K), and the 512-token union - capped to 512 MiB, less than 32K recent KV - reaches 84% on step 1 and 90% on step 2, nearly removing the ramp (Figure 11).
+
+**预热策略.** 在 Q = 32K 时, 我们以不预热为基线, 比较第一步前填充缓存的三种办法. 每层最多预装 2048 块 (合计 544 MiB). 随机选历史块帮助很小, 即使填满第一步也只有 18% 命中率. 装入最近的连续 KV 效果更好, 但随上下文增长而减弱. 取末尾 16K 个 token, 历史长 128K 至 192K 时第一步命中 40%, 超过 512K 后降至 30%, 装满最近的 32K 也只有 49%. 预填充自身的选块结果能找到散布各处的重要块. 取最后 64 个 token 选中块的并集, 预装量与最近 16K 的方案相近, 第一步命中率翻倍至 74%, 超过 512K 后仍高于 71%. 取最后 512 个的并集, 上限为 512 MiB, 少于最近 32K 的方案, 第一步达到 84%, 第二步达到 90%, 几乎消除了爬升期 (图 11).
+
+Design: best-effort tail warm-up. Let Lext count the prompt tokens that prefill computes rather than reuses from the prefix cache. MFlashKV warms the cache with the blocks selected by the last min(Lext, 512) prompt tokens, capped at the per-layer quota (2,048 blocks at Q = 32K); a 1,024-token tail adds under 0.4 percentage points of step-1 hit rate under this cap. A per-layer kernel records, for each block, the last such token that selected it (atomicMax), and prefill keeps the most recently selected blocks. Before the request joins a decode batch, prefill writes them from its HBM over RDMA into slots lent from the cold end of the decode GPU's pool. Between two decode steps, decode installs the blocks at the hot end, deduplicates blocks that other requests already cache, and returns unused or stale slots to the cold end.
+
+**利用可用的尾部记录尽量预热.** 令 Lext 为提示词中由预填充实际计算, 未复用前缀缓存的 token 数. MFlashKV 用最后 min(Lext, 512) 个提示词 token 选中的块预热, 受每层配额限制 (Q = 32K 时为 2048 块). 在这个限制下将尾部扩至 1024 个 token, 第一步命中率提高不到 0.4 个百分点. 每层内核用 atomicMax 记录最后选中各块的 token, 预填充保留最近选中的块. 请求加入解码批次前, 预填充经 RDMA 从自身 HBM 将块写入解码 GPU 池冷端借出的槽位. 在两个解码步骤之间, 解码端将这些块装到热端, 与其他请求已缓存的块去重, 把未使用或过期的槽位归还冷端.
+
+When Lext is short, as after a brief follow-up or tool output, prefill uses whatever tail it has, so selections over cached prefixes need never be stored or recomputed. Even a 16-token tail raises the step-1 hit rate to 61% - well above filling all 32K tokens with recent KV (49%) at under a quarter of the preload volume - while adding only 4% to the total bytes moved. The full 512-token tail lifts the per-request hit rate from 81.6% to 90.5% and cuts decode-time SSD reads by 25%, trading them for a 512 MiB GPU-to-GPU RDMA transfer per request that completes before the first decode step, outside every fetch window.
+
+简短的追问或工具输出可能使 Lext 很小, 此时预填充有多少尾部记录就用多少, 无须保存或重算缓存前缀的选择. 即使尾部只有 16 个 token, 第一步命中率也能达到 61%, 明显高于装满最近 32K 的 49%, 预装量不到后者四分之一, 传输总字节数只增加 4%. 完整使用 512 个尾部 token 时, 每请求命中率从 81.6% 升至 90.5%, 解码期间 SSD 读取量减少 25%. 代价是每请求一次 512 MiB 的 GPU 间 RDMA 传输, 在第一次解码之前完成, 不占用任何取数窗口.
+
+# 7. GPU 驱动的跨节点访问 (GPU-Driven Access Across Nodes)
+
+After planning, each offloaded layer hands the I/O engine a batch of 4 KiB reads with known LBAs and reserved HBM cache slots, spread across local and remote SSDs. The fetch window in Equation 2 and the serving runtime's scheduling model impose three requirements on the I/O engine:
+
+规划完成后, 每个卸载层向 I/O 引擎交付一批分散在本地和远端 SSD 上的 4 KiB 读请求. 逻辑块地址 (LBA) 已知, HBM 缓存槽位也已预留. 式 (2) 的取数窗口与推理运行时的调度方式对 I/O 引擎提出了三项要求.
+
+Bounded cross-node batch latency. The per-read cost must be small enough for the whole batch, including its slowest remote read, to complete within layer ℓ−1; a CPU relay at either endpoint adds software coordination to every read and saturates under small random I/O (Observation 1).
+
+**控制跨节点批次延迟.** 单次读取成本必须足够低, 让整批请求连同最慢的一次远端读取都能在第 ℓ-1 层内完成. 任一端使用 CPU 中转都会让每次读取增加软件协调开销, 在小块随机 I/O 下达到饱和 (观察 1).
+
+No GPU compute contention while reads are in flight. The batch must not consume the GPU resources that layer ℓ−1 is using while its reads are in flight.
+
+**读取期间不争用 GPU 算力.** 一批读取尚在进行时, 不应占用第 ℓ-1 层正在使用的 GPU 资源.
+
+Direct GPU initiation inside the device execution graph. The GPU must initiate each layer's reads directly from the miss list produced on the device, so that I/O submission can run inside the captured execution graph. If the CPU had to wait for this list before submitting the reads, that per-layer synchronization would put the host on the decode critical path and limit its ability to schedule the next batch while the GPU executes the current one.
+
+**在设备执行图中直接由 GPU 发起.** GPU 必须根据设备上生成的未命中列表直接发起各层读取, 让 I/O 提交在捕获的执行图内运行. 如果 CPU 必须等列表生成再提交, 逐层同步就会让主机进入解码关键路径, 限制其在 GPU 执行当前批次时调度下一批的能力.
+
+The engine meets these requirements by letting the serving GPU drive remote NVMe queues directly and by splitting each batch into a submission kernel and a completion kernel.
+
+为满足这些要求, 引擎让推理 GPU 直接驱动远端 NVMe 队列, 把每批操作拆成提交内核和完成内核.
+
+## 7.1 GPU 驱动的 NVMe 队列 (GPU-Driven NVMe Queues)
+
+A CPU-free data path. To remove the host CPU bottleneck for small random reads shown in Figure 3(b), the serving GPU directly initiates every SSD read and write on the I/O data path. For cross-node I/O, the engine uses only standard one-sided RDMA reads and writes to access remote NVMe queues, ring doorbells, and transfer KV blocks. During setup, a storage-side kernel module creates NVMe submission and completion queues (SQ/CQ), with one 4 KiB staging slot per SQ entry. For each queue pair, the module exposes five RDMA regions covering the SQ, the CQ, the staging buffer, and the SQ-tail and CQ-head doorbells (Figure 12). Each doorbell region covers only its four-byte register. The staging buffer resides in pinned host memory or in the HBM of a storage-node GPU. Its size is set by the queues, not by history: a depth-256 queue needs 1 MiB of payload slots plus 20 KiB for its SQ and CQ. The serving GPU drives its RNIC through a device networking interface to write commands to the remote SQ. Its subsequent RDMA write to the SQ-tail doorbell reaches the SSD controller as a PCIe peer-to-peer register write, prompting the SSD controller to fetch and execute the queued read or write commands. This path requires no remote CPU polling loop, software target, or CPU relay. CPUs handle only initialization, registration, and recovery. Neither endpoint requires CPU intervention for SSD reads or writes on the data path.
+
+**绕过 CPU 的数据路径.** 为消除图 3b 中小块随机读的主机 CPU 瓶颈, 推理 GPU 直接发起数据路径上的每次 SSD 读写. 跨节点 I/O 只用标准单边 RDMA 读写访问远端 NVMe 队列, 写门铃和传输 KV 块. 初始化时, 存储端内核模块创建 NVMe 提交队列和完成队列 (SQ/CQ), 每个 SQ 条目配一个 4 KiB 暂存槽. 每对队列开放五个 RDMA 区域, 对应 SQ, CQ, 暂存缓冲区, SQ 尾门铃和 CQ 头门铃 (图 12). 每个门铃区域只覆盖其 4 字节寄存器. 暂存区位于锁页主机内存或存储节点 GPU 的 HBM 中. 大小由队列决定, 与历史长度无关. 深度为 256 的队列需要 1 MiB 数据槽和 20 KiB 的 SQ 与 CQ 空间. 推理 GPU 通过设备网络接口驱动 RDMA 网卡, 将命令写入远端 SQ. 随后对 SQ 尾门铃的 RDMA 写以 PCIe 点对点寄存器写的形式抵达 SSD 控制器, 触发控制器取出并执行排队的读写命令. 这条路径无须远端 CPU 轮询, 软件目标端或 CPU 中转. CPU 只负责初始化, 注册和恢复. 数据路径上的 SSD 读写无须任一端 CPU 介入.
+
+Exclusive queues, striped blocks. Each GPU owns dedicated NVMe queue pairs on the SSDs it accesses, so it can submit requests and allocate staging slots independently. GPUs and storage nodes therefore progress concurrently, and adding storage nodes adds capacity without a CPU relay. To balance read and write load, we stripe KV blocks across SSDs in 4 KiB units, so a layer's miss batch spreads over many drives and no single SSD sets its completion time. The I/O engine groups cache misses by destination SSD. It submits each group through the GPU's dedicated queues on that drive.
+
+**独占队列, 条带化分块.** 每块 GPU 在其访问的 SSD 上拥有专用 NVMe 队列对, 可以独立提交请求和分配暂存槽. 各 GPU 与存储节点可并发推进, 增加存储节点就能扩容, 无须 CPU 中转. 为均衡读写负载, 我们以 4 KiB 为单位把 KV 块条带化分布在多块 SSD 上, 让一层的缺失块分散到多盘, 避免单盘决定整批完成时间. I/O 引擎按目标 SSD 对未命中项分组, 通过 GPU 在相应盘上的专用队列提交各组.
+
+## 7.2 提前提交, 使用前完成 (Issue Early, Finish Before Use)
+
+Lookahead tells the engine each batch a full layer before attention needs it. The engine exploits this lead time with two choices motivated by Observation 1: batch reads to amortize remote coordination, and release GPU resources between submission and completion, so that the reads overlap layer ℓ−1 instead of competing with it. It implements them with separate issue and finish kernels (Figure 12).
+
+前瞻让引擎在注意力需要数据前整整一层就知道每批请求. 根据观察 1, 引擎采取两项措施利用这段时间. 批量读取以分摊远程协调开销, 提交和完成之间释放 GPU 资源, 让读取与第 ℓ-1 层重叠又不争用算力. 具体由独立的 issue 和 finish 内核实现 (图 12).
+
+<div class="paper-shared">
+
+![figure-12](/assets/images/posts/mflashkv/figure-12.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 12: Asynchronous I/O between a serving GPU and a remote SSD. Submit, the issue kernel, writes the commands and the SQ-tail doorbell over RDMA (❶-❷); the SSD then executes the reads on its own (❸-❺). Complete, the finish kernel, fetches completions and pages in one RDMA chain and acknowledges them (❻-❼) before attention uses the KV in HBM (❽).</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 12: 推理 GPU 与远端 SSD 间的异步 I/O. 提交内核 issue 通过 RDMA 写入命令和 SQ 尾门铃 (❶ 至 ❷), SSD 随后独立执行读取 (❸ 至 ❺). 完成内核 finish 用一条 RDMA 链取回完成项和数据页并确认 (❻ 至 ❼), 注意力随后使用 HBM 中的 KV (❽).</span>
+
+</div>
+
+issue: publish commands in order. At each decode step, the GPU batches reads for each offloaded layer's missing KV blocks by destination queue. For each distinct missing block, GPU threads construct a 64-byte NVMe command that specifies the starting LBA of the 4 KiB read and the DMA address of its staging slot (Figure 12, steps ❶-❷). The GPU posts one chain of RDMA work requests: a write of the commands at the remote SQ tail, an eight-byte read of the SQ region, and a fenced write to the SQ-tail doorbell. The readback and fence order SQ visibility before the doorbell; issue then returns with reads in flight.
+
+**issue 按序发布命令.** 每步解码中, GPU 按目标队列将每个卸载层缺失的 KV 块组成读批次. 对每个不同的缺失块, GPU 线程构造一条 64 字节的 NVMe 命令, 指定 4 KiB 读取的起始 LBA 和暂存槽的 DMA 地址 (图 12 步骤 ❶ 至 ❷). GPU 提交一条 RDMA 工作请求链, 依次在远端 SQ 尾写入命令, 回读 SQ 区域的 8 字节, 最后用带栅栏的写操作更新 SQ 尾门铃. 回读和栅栏确保门铃更新前 SQ 内容已可见. 随后 issue 返回, 读取继续进行.
+
+finish: completion, then data. Near the consuming layer, finish posts a second chain that reads outstanding CQ entries and, with fenced reads, moves pending pages from staging into their reserved HBM slots, saving a round trip (step ❻). It matches entries by command ID, phase, and status. The SSD publishes a completion after writing its data; the transport validates that completion and the corresponding page's visibility before exposing it to attention. One CQ-head doorbell write then recycles the batch (step ❼), and attention waits until every queue serving the layer is ready.
+
+**finish 先确认完成, 再交付数据.** 临近使用数据的层时, finish 提交第二条链, 读取待处理的 CQ 项, 再用带栅栏的读操作将待取页从暂存区搬到预留的 HBM 槽位, 省去一次往返 (步骤 ❻). 它根据命令编号, 阶段位和状态码匹配完成项. SSD 写完数据后才发布完成项. 传输层验证完成项并确认相应页可见后, 才将数据交给注意力. 一次 CQ 头门铃写即可回收整批条目 (步骤 ❼). 注意力要等本层所有队列就绪.
+
+No resident polling. The serving execution graph schedules issue and finish as separate kernels. Once issue submits the batch and returns, the SSD services the reads autonomously, freeing the serving GPU's processors for model computation without polling during that interval. If the reads on a queue have completed by the time finish runs, the fused completion path retrieves the completion entries and data pages in a single RDMA work-request chain. Otherwise, finish waits for the outstanding reads before making the batch available to attention.
+
+**无常驻轮询.** 推理执行图将 issue 和 finish 作为独立内核调度. issue 提交批次并返回后, SSD 自主处理读取, 推理 GPU 的处理器可执行模型计算, 期间无须轮询. 如果 finish 运行时某队列的读取已完成, 融合的完成路径就通过一条 RDMA 工作请求链取回完成项和数据页. 否则 finish 等待其余读取完成后才把这批数据交给注意力.
+
+GPU-only initiation keeps I/O inside the graph. GPU kernels drive the read path from command construction through doorbell writes and completion validation, allowing the serving runtime to capture I/O alongside model computation in a device execution graph. For each offloaded layer, the planner writes the missing block IDs, their LBAs, and their destination slots to device memory. The issue kernel reads these values directly, so the host need not supply them as launch parameters. The runtime can therefore replay the same graph across decode steps as the miss count varies, without host callbacks, device-to-host copies of the miss list, or per-layer graph breaks. With CPU-initiated I/O, whether through a local I/O stack or a storage-node CPU proxy, the host must obtain each layer's miss list before submitting its reads. This dependency requires GPU-host synchronization at each offloaded layer and splits the decode step into per-layer launches.
+
+**完全由 GPU 发起使 I/O 留在执行图内.** 从构造命令, 写门铃到验证完成项, 整条读取路径由 GPU 内核驱动, 推理运行时可以把 I/O 和模型计算一起捕获到设备执行图中. 每个卸载层的规划器将缺失块编号, LBA 和目标槽位写入设备内存. issue 直接读取这些值, 主机无须通过启动参数传入. 即使解码各步的未命中数量变化, 运行时也能重放同一张图, 无须主机回调, 无须将未命中列表复制回主机, 也无须逐层中断执行图. 若由 CPU 发起 I/O, 无论走本地 I/O 栈还是存储节点 CPU 代理, 主机都须先取得每层未命中列表再提交读取. 这种依赖要求每个卸载层都在 GPU 和主机之间同步, 把解码步骤拆成逐层启动.
+
+Compatibility with asynchronous serving. Keeping the host off the per-layer path also preserves the asynchronous, overlapped CPU scheduling that modern serving engines use to hide host overhead. Since the CPU never waits for KV reads, it can prepare and launch the next step's batch, scheduling decisions, and post-processing while the GPU executes the current step, and the KV reads of every offloaded layer proceed within the GPU's timeline. With CPU-initiated I/O, the host would rejoin the critical path once per layer, and the scheduler could no longer run ahead of the device.
+
+**与异步推理兼容.** 让主机退出逐层路径也保留了现代推理引擎用来掩盖主机开销的异步重叠式 CPU 调度. CPU 无须等 KV 读取, 可以趁 GPU 执行当前步骤准备和启动下一步批次, 作出调度决策并执行后处理. 各卸载层的 KV 读取沿 GPU 时间线推进. 若由 CPU 发起 I/O, 主机每层都要重新进入关键路径, 调度器便无法领先设备运行.
+
+Writes reuse the protocol. After a layer completes, its finished 16-token blocks are written to SSDs through the same submit chain as a read, with the payload uploaded to the staging slot at the head of the chain, so the fenced readback also orders the payload before the doorbell. Writes use low-priority queues separate from critical-path reads, with bounded outstanding writes, so they never compete for the fetch window; the incomplete tail block stays pinned in HBM. Each write is issued with FUA (force unit access) and completes only after a valid NVMe completion.
+
+**写入复用同一协议.** 一层完成后, 填满 16 个 token 的块通过与读相同的提交链写入 SSD. 链首增加向暂存槽上传数据的操作, 带栅栏的回读也就能确保写门铃前数据已就绪. 写操作使用与关键路径读取分开的低优先级队列, 限制未完成写入数, 避免争用取数窗口. 未填满的尾块固定在 HBM. 每次写入都设置强制单元访问 (FUA), 只有收到有效的 NVMe 完成项才算完成.
+
+# 8. 评估 (Evaluation)
+
+We evaluate MFlashKV on MiniMax-M4 with recorded agentic sessions. Our evaluation asks whether MFlashKV preserves HBM-level latency while SSDs expand KV capacity, and whether that capacity lets the same GPUs serve more sessions at higher throughput. Section 8.2 evaluates end-to-end serving, Section 8.3 isolates cache and fetch-schedule choices, and Sections 8.4-8.5 examine model quality and SSD access.
+
+我们在 MiniMax-M4 上用记录下来的智能体会话评估 MFlashKV. 我们关心的是, 用 SSD 扩大 KV 容量后能否保持 HBM 级延迟, 以及增加的容量能否让相同的 GPU 以更高吞吐量服务更多会话. 第 8.2 节评估端到端服务, 第 8.3 节分别研究缓存和取数调度, 第 8.4 和 8.5 节考察模型质量与 SSD 访问.
+
+## 8.1 实验设置 (Experimental Setup)
+
+Deployment. Prefill and decode run on separate instances across a multi-node cluster: three prefill instances pipeline MiniMax-M4, and one decode instance spans 16 data-parallel attention ranks with expert-parallel MoE. A five-layer draft model proposes seven tokens per step. All systems use the same 90% of GPU HBM for weights and KV. History resides on 32 SSDs across four nodes, accessed at queue depth 1,024 with round-robin arbitration.
+
+**部署.** 多节点集群上, 预填充和解码分别运行在不同实例中. 三个预填充实例以流水线方式执行 MiniMax-M4, 一个解码实例跨 16 个数据并行注意力进程 (rank), MoE 采用专家并行. 五层草稿模型每步提出七个候选 token. 各系统都用 GPU HBM 的 90% 存放权重和 KV. 历史数据分布在四个节点的 32 块 SSD 上, 队列深度为 1024, 采用轮询仲裁.
+
+Agent workload. We replay 429 DeepSWE sessions (51,225 requests) in closed loop with ten replicas of each: a session issues its next turn after the recorded think time, and the server emits the recorded output tokens. On average, a request's 114.4K-token prompt consists of 113.8K tokens of session history plus 0.65K new input tokens, and the request generates 0.77K output tokens. Speculative acceptance is simulated identically for all systems: each draft token is accepted with probability 0.8 until the first rejection, 4.16 tokens per decode step on average.
+
+**智能体负载.** 我们对 429 个 DeepSWE 会话 (51225 个请求) 各复制十份, 以闭环方式回放. 每个会话等待记录中的思考时间后发起下一轮, 服务端输出记录中的 token. 请求的提示词平均长 114.4K 个 token, 其中会话历史为 113.8K, 新输入为 0.65K, 平均生成 0.77K 个输出 token. 所有系统都以相同方式模拟推测解码接受过程, 每个草稿 token 以 0.8 的概率被接受, 直到首次拒绝, 平均每个解码步骤产生 4.16 个 token.
+
+Baselines and metrics. Table 2 lists the baselines. All-HBM keeps every history in HBM; HiCache (Xie, 2025), SGLang's hierarchical KV cache, keeps them in host DRAM between turns. MFlashKV (DRAM) isolates the storage tier: it replaces the SSD pool with a 1.4 TB pinned host-memory store on each decode node and reads misses with GPU copy kernels, as HiSparse (Xie et al. 2026a) does, but keeps MFlashKV's lookahead and cache. It is thus a stronger DRAM baseline than HiSparse itself, which fetches each layer's misses only after that layer's own selection and gives each layer a fixed cache partition (Section 8.3). All baselines use the same adapted model as MFlashKV, with Janus running under its two-pass speculative-prefetch and corrective-read schedule (Section 8.3). We report output throughput, median and tail time per output token (TPOT), and read stall, the share of decode time spent waiting for KV reads, and summarize each system by the highest throughput it sustains under a median-TPOT target.
+
+**基线和指标.** 表 2 列出各基线. All-HBM 将全部历史保存在 HBM. SGLang 的分层 KV 缓存 HiCache (Xie, 2025) 在轮次之间将历史保存在主机 DRAM. 为单独考察存储层, MFlashKV (DRAM) 将 SSD 池替换为每个解码节点上 1.4 TB 的锁页主机内存, 像 HiSparse (Xie 等, 2026a) 一样用 GPU 复制内核读取缺失块, 同时保留 MFlashKV 的前瞻和缓存机制. 因而这一 DRAM 基线强于原版 HiSparse, 后者在每层自己选完块后才读取缺失块, 为每层划分固定缓存分区 (第 8.3 节). 所有基线都使用与 MFlashKV 相同的适配后模型, Janus 采用两遍推测预取与补读调度 (第 8.3 节). 我们报告输出吞吐量, 每个输出 token 耗时 (TPOT) 的中位数和尾部值, 以及读取等待占解码时间的比例. 各系统以满足 TPOT 中位数目标时能维持的最高吞吐量作比较.
+
+<div class="paper-shared">
+
+<span class="paper-caption paper-lang-en" lang="en">Table 2: Baselines and comparison goals. † Run as MFlashKV (DRAM).</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">表 2: 基线与比较目的. † 实际以 MFlashKV (DRAM) 运行.</span>
+
+<div class="paper-table paper-lang-en" lang="en">
+
+|Method|KV tier|Comparison goal|
+|---|---|---|
+|All-HBM|HBM|Latency gap|
+|HiCache (Xie, 2025)|HBM + DRAM|Session KV cache|
+|HiSparse (Xie et al. 2026a)†|Host DRAM|DRAM vs. SSD tier|
+|Janus (He et al. 2026)|SSD|Latency / throughput|
+|MFlashKV|SSD|Full co-design|
+
+</div>
+
+<div class="paper-table paper-lang-zh" lang="zh-CN">
+
+|方法|存储层|比较目的|
+|---|---|---|
+|All-HBM|HBM|延迟差距|
+|HiCache (Xie, 2025)|HBM + DRAM|会话 KV 缓存|
+|HiSparse (Xie et al. 2026a)†|主机 DRAM|比较 DRAM 与 SSD|
+|Janus (He et al. 2026)|SSD|延迟与吞吐量|
+|MFlashKV|SSD|完整协同设计|
+
+</div>
+
+</div>
+
+## 8.2 端到端服务性能 (End-to-End Serving Performance)
+
+We raise the number of concurrent sessions until the KV of running requests outgrows each tier in turn: at 768 sessions it fits in HBM, at 1,152 it exceeds HBM and fills host DRAM, and beyond that only SSD can hold it. Figure 13 reports end-to-end metrics at each session count. Table 3 condenses them into the highest throughput each system sustains under a TPOT target: at a 25 ms median TPOT, MFlashKV achieves 1.25×, 1.39×, and 1.39× the highest qualifying throughput of MFlashKV (DRAM), HiCache, and all-HBM, respectively, while Janus meets the target at no load.
+
+我们逐步增加并发会话数, 使运行中请求的 KV 依次超过各级容量. 768 个会话时能放进 HBM, 1152 个会话时超过 HBM 并占满主机 DRAM, 再增加就只有 SSD 能容纳. 图 13 给出了各并发量下的端到端指标. 表 3 汇总各系统满足 TPOT 目标时能维持的最高吞吐量. TPOT 中位数上限为 25 ms 时, MFlashKV 的最高达标吞吐量分别为 MFlashKV (DRAM), HiCache 和 All-HBM 的 1.25 倍, 1.39 倍和 1.39 倍. Janus 在所有测试负载下均未达标.
+
+<div class="paper-shared">
+
+![figure-13](/assets/images/posts/mflashkv/figure-13.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 13: End-to-end metrics at 768, 1,152, 1,536, and 1,920 concurrent sessions. The bottom row groups the SSD and Janus bars by session count. Mean BS counts active decoding requests per rank. TPOT percentiles are computed across requests. Each metric uses the same scale across rows. N/A denotes unavailable read-stall measurements for HBM and HiCache.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 13: 并发会话数为 768, 1152, 1536 和 1920 时的端到端指标. 底行按会话数将 SSD 和 Janus 的柱形分组. 平均批量 (Mean BS) 为每个 rank 的活跃解码请求数. TPOT 分位数按请求统计. 同一指标在各行使用相同刻度. N/A 表示 HBM 和 HiCache 缺少读取等待测量值.</span>
+
+</div>
+
+<div class="paper-shared">
+
+<span class="paper-caption paper-lang-en" lang="en">Table 3: Highest measured output throughput (K tokens/s) under a median-TPOT target, and what bounds it. MFlashKV is bounded only by the largest load we ran.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">表 3: TPOT 中位数限制下的最高实测输出吞吐量 (千 token/s) 及限制因素. MFlashKV 只受本次最大测试负载限制.</span>
+
+<div class="paper-table paper-lang-en" lang="en">
+
+|System|≤ 20 ms|≤ 25 ms|Bounded by|
+|---|---|---|---|
+|All-HBM|38.8|38.8|HBM capacity|
+|HiCache|38.5|38.6|Step time|
+|MFlashKV (DRAM)|42.9|42.9|DRAM capacity|
+|Janus|-|-|Read stalls|
+|MFlashKV|47.6|53.8|-|
+
+</div>
+
+<div class="paper-table paper-lang-zh" lang="zh-CN">
+
+|系统|≤ 20 ms|≤ 25 ms|限制因素|
+|---|---|---|---|
+|All-HBM|38.8|38.8|HBM 容量|
+|HiCache|38.5|38.6|单步耗时|
+|MFlashKV (DRAM)|42.9|42.9|DRAM 容量|
+|Janus|-|-|读取等待|
+|MFlashKV|47.6|53.8|-|
+
+</div>
+
+</div>
+
+While KV fits in HBM, offloading costs little. At 768 sessions, MFlashKV reaches 99.3% of all-HBM throughput (38.5K versus 38.8K tokens/s). MFlashKV (DRAM) delivers comparable throughput at 37.0K tokens/s. Lookahead leaves MFlashKV waiting on reads for only 1.7% of decode time. Janus, on the same SSDs, waits for 23.4%: blocks its predictor misses are fetched only after the exact selection, on the critical path. MFlashKV therefore delivers 1.71× its throughput at 48.9% lower median TPOT. Janus keeps more requests active per rank (Figure 13(a)) only because, in closed loop, slower decoding leaves each request in the batch longer.
+
+**KV 能放入 HBM 时, 卸载开销很小.** 768 个会话下, MFlashKV 吞吐量达到 All-HBM 的 99.3% (每秒 38.5K 对 38.8K 个 token). MFlashKV (DRAM) 也接近, 为每秒 37.0K 个 token. 借助前瞻, MFlashKV 只有 1.7% 的解码时间用于等待读取. 使用相同 SSD 的 Janus 要等待 23.4%, 因为预测漏掉的块只能在精确选择后沿关键路径补读. 因此 MFlashKV 的吞吐量为其 1.71 倍, TPOT 中位数低 48.9%. 图 13a 中 Janus 每个 rank 活跃请求数更多, 仅仅因为闭环回放中较慢的解码让请求在批次中停留更久.
+
+Beyond HBM, capacity becomes throughput. At 1,152 sessions, the histories resident on each decode rank (about 7.7M tokens) exceed its 5.45M-token HBM pool, which holds about 48 requests of mean length (114K tokens). All-HBM collapses: evicted histories must be recomputed on their next turn, prefill saturates, and throughput falls to 2.1K tokens/s. HiCache instead restores evicted histories from host DRAM before their next turn, copying 29.9 TB (about 3.1 GB/s per rank) over the 600 s window. Its batch grows 1.6× (to 56.0 requests per rank), but its median TPOT grows 1.58× (to 23.3 ms), so its throughput stays at 38.6K tokens/s.
+
+**超过 HBM 后, 容量转化为吞吐量.** 1152 个会话时, 每个解码 rank 驻留约 770 万个历史 token, 超出能容纳 545 万个 token 的 HBM 池. 这个池约能放下 48 个平均长度 (114K) 的请求. All-HBM 性能骤降, 淘汰的历史在下一轮要重算, 预填充饱和, 吞吐量降至每秒 2.1K 个 token. HiCache 在下一轮前从主机 DRAM 恢复被淘汰的历史, 600 秒内复制 29.9 TB (每个 rank 约 3.1 GB/s). 批量增至 1.6 倍 (每个 rank 56.0 个请求), TPOT 中位数也增至 1.58 倍 (23.3 ms), 因而吞吐量停留在每秒 38.6K 个 token.
+
+MFlashKV, by contrast, keeps only each request's active working set in HBM: its batch grows 1.50× (to 50.7 requests per rank) while its median TPOT rises by only 20.3% (to 17.1 ms), lifting output throughput by 23.6% to 47.6K tokens/s with just a 0.8% read stall.
+
+MFlashKV 在 HBM 只保留各请求的活跃工作集. 批量增至 1.50 倍 (每个 rank 50.7 个请求), TPOT 中位数只上升 20.3% 至 17.1 ms, 输出吞吐量提高 23.6% 至每秒 47.6K 个 token, 读取等待仅占 0.8%.
+
+At the same load, MFlashKV (DRAM) delivers 42.9K tokens/s and fills each decode node's 1.4 TB KV store. Each node manages its DRAM store independently, with no pooling across nodes. Routing a session's next turn to a different node can therefore leave the same KV prefix cached on both nodes, reducing the capacity available for other sessions. To reuse the cached prefix, the scheduler strongly favors the node that already holds it. This preference can leave some decode DP ranks more heavily loaded than others. With the shared disaggregated SSD pool, any decode rank can fetch that history, giving the scheduler more freedom to balance work across ranks. The throughput advantage also translates into more completed agent turns. At 1,152 sessions, MFlashKV completes 58.4 requests/s, compared with 54.0 for MFlashKV (DRAM) and 48.3 for HiCache (Figure 13(g)).
+
+相同负载下, MFlashKV (DRAM) 每秒输出 42.9K 个 token, 占满每个解码节点 1.4 TB 的 KV 存储. 每个节点独立管理 DRAM, 跨节点不共享. 若会话下一轮被路由到其他节点, 同一 KV 前缀可能在两处都留下副本, 挤占其他会话的空间. 为复用前缀, 调度器强烈偏好已经缓存它的节点, 可能导致部分解码 DP rank 负载偏高. 使用共享的独立 SSD 池时, 任意解码 rank 都可取回历史, 调度器更容易均衡负载. 吞吐量优势也体现在完成的智能体轮次上. 1152 个会话时 MFlashKV 每秒完成 58.4 个请求, MFlashKV (DRAM) 为 54.0, HiCache 为 48.3 (图 13g).
+
+Beyond DRAM, only SSD scales. From 1,152 to 1,920 concurrent sessions, MFlashKV's mean decode batch size grows to 78.8 requests per rank, and its output throughput rises by 13% to 53.8K tokens/s. Throughput increases by only 4% from 1,536 to 1,920 sessions, consistent with the diminishing returns at larger batch sizes in Figure 14(a).
+
+**超过 DRAM 后, 只有 SSD 还能扩展.** 并发会话从 1152 增至 1920, MFlashKV 平均解码批量增至每个 rank 78.8 个请求, 输出吞吐量提高 13% 至每秒 53.8K 个 token. 从 1536 增至 1920 时吞吐量只提高 4%, 与图 14a 中大批量下边际收益递减的现象一致.
+
+Larger decode batches also give MFlashKV more time to overlap KV reads with computation. For the earliest offloaded layers, KV reads overlap with the relatively short computation of the preceding dense layers. Smaller decode batches shorten this window further, while even a small read batch incurs submission, SSD service, and completion latency. As a result, a layer can still be waiting for KV when it is ready to compute attention. As the batch grows, more of this latency is hidden: KV read stalls fall from 0.8% of decode rank time at 1,152 sessions to 0.3% at 1,536 and 0.2% at 1,920.
+
+更大的解码批量也让 MFlashKV 有更多时间将 KV 读取与计算重叠. 最早的几个卸载层只能利用前一稠密层相对短暂的计算时间. 较小的解码批量进一步缩短窗口, 即使很小的读取批次也要付出提交, SSD 服务和完成延迟. 因而某层准备好计算注意力时可能还在等 KV. 随着批量增大, 更多延迟得到掩盖. KV 读取等待占解码 rank 时间的比例从 1152 个会话时的 0.8% 降至 1536 个时的 0.3% 和 1920 个时的 0.2%.
+
+Janus must fetch blocks missed by its predictor after the final selection, leaving those reads on the critical path. At both 1,536 and 1,920 sessions, it spends about 20% of decode rank time waiting for KV reads. At these loads, MFlashKV delivers 1.5-1.6× the output throughput of Janus at about half its median TPOT. At 1,920 sessions, MFlashKV completes 70.0 requests/s versus 42.9 for Janus (1.63×), despite having fewer active requests per decode rank (Figure 13(a, g)).
+
+Janus 要在最终选择后取回预测器漏掉的块, 这些读取落在关键路径上. 在 1536 和 1920 个会话下, 解码 rank 都有约 20% 的时间在等 KV. 这两种负载下, MFlashKV 的输出吞吐量为 Janus 的 1.5 至 1.6 倍, TPOT 中位数约为其一半. 1920 个会话时, 尽管每个解码 rank 的活跃请求更少, MFlashKV 每秒完成 70.0 个请求, Janus 为 42.9 个, 相差 1.63 倍 (图 13a, g).
+
+Why SSDs keep up. Fixing the number of requests per rank separates per-step cost from capacity (Figure 14(a)). At equal batch, MFlashKV reaches 95.1-97.5% of all-HBM throughput. It delivers throughput comparable to MFlashKV (DRAM) at 10 and 20 requests per rank and outperforms it by 1.9% at 40 and 4.1% at 64. SSD then admits batches DRAM cannot hold: at 128 requests per rank, MFlashKV delivers 59.1K tokens/s, 15.5% above the best of MFlashKV (DRAM) (51.2K at 64). Reads grow with the batch, from 5.9 to 205.9 MB per rank and step, as the deduplicated miss rate rises from under 0.9% to 2.32% (Figure 14(b)), yet they still finish inside the lookahead window: at layer 32, the KV is ready 0.12-0.28 ms before attention needs it at every batch size (Figure 14(c)).
+
+**SSD 为什么跟得上.** 固定每个 rank 的请求数可以将单步开销与容量影响分开 (图 14a). 相同批量下, MFlashKV 达到 All-HBM 吞吐量的 95.1% 至 97.5%. 每个 rank 有 10 和 20 个请求时与 MFlashKV (DRAM) 相当, 40 和 64 个请求时分别高 1.9% 和 4.1%. SSD 还能容纳 DRAM 放不下的批次. 每个 rank 有 128 个请求时, MFlashKV 每秒输出 59.1K 个 token, 比 DRAM 版本的最佳值 (64 个请求时为 51.2K) 高 15.5%. 随批量增大, 去重后的未命中率从不足 0.9% 增至 2.32%, 每个 rank 每步读取量从 5.9 MB 增至 205.9 MB (图 14b), 仍能在前瞻窗口内读完. 第 32 层在所有批量下都比注意力需要 KV 的时刻早 0.12 至 0.28 ms 就绪 (图 14c).
+
+<div class="paper-shared">
+
+![figure-14](/assets/images/posts/mflashkv/figure-14.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 14: Fixed-batch decoding. (a) Throughput of MFlashKV, MFlashKV (DRAM), and all-HBM. (b) SSD read volume (left) and deduplicated miss rate (right). (c) KV-fetch time and available compute window at layer 32. (d) Step-time overhead relative to global LRU at Q = 64K (77.8 ms; bars) and SSD read volume including the cold start (lines).</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 14: 固定批量解码. (a) MFlashKV, MFlashKV (DRAM) 和 All-HBM 的吞吐量. (b) SSD 读取量 (左) 与去重后的未命中率 (右). (c) 第 32 层 KV 取数时间和可用计算窗口. (d) 相对 Q = 64K 时全局 LRU (77.8 ms) 的单步时间开销 (柱形) 及含冷启动的 SSD 读取量 (折线).</span>
+
+</div>
+
+## 8.3 消融实验 (Ablation Study)
+
+We use the deployment of Section 8.1 with speculative acceptance fixed at four tokens per step. Each decode rank serves 64 requests drawn from recorded agentic sessions (114K tokens on average), released together for 512 decode steps; we report the median step time across ranks.
+
+采用第 8.1 节的部署, 固定每步接受四个推测 token. 每个解码 rank 从记录的智能体会话中选取 64 个请求, 平均长 114K 个 token, 同时放行并执行 512 个解码步骤. 我们报告各 rank 单步耗时的中位数.
+
+Cache quota. Figure 14(d) varies the cache quota Q, the cache tokens per request and offloaded layer, under two exact-LRU policies: global (Section 6.1), which pools all requests' slots on a rank, and request-local, which gives each request a private partition shared by its layers. From 64K to 12K, reads grow 6× while step time rises by at most 1.7%; it rises 7-8% at 8K and 18-24% at 6K. At 4K, the quota falls below the 294-311 distinct blocks selected per step (Section 6.1), and step time grows 3.8-5.6×. The two policies differ by under one point down to 8K; request-local reads 1-10% more because idle slots cannot move between requests.
+
+**缓存配额.** 图 14d 在两种精确 LRU 策略下改变每请求每卸载层的缓存 token 数 Q. 全局策略 (第 6.1 节) 汇集同一 rank 所有请求的槽位, 请求局部策略则让每个请求独占一个跨层共享的分区. 从 64K 降至 12K, 读取量增至六倍, 单步耗时最多增加 1.7%. 降至 8K 时增加 7% 至 8%, 6K 时增加 18% 至 24%. 4K 时配额低于每步选中的 294 至 311 个不同块所需空间 (第 6.1 节), 单步耗时增至 3.8 至 5.6 倍. 直至 8K, 两种策略的耗时增幅相差不到一个百分点. 请求局部策略的空闲槽位无法在请求间调剂, 因而多读 1% 至 10%.
+
+Why not per-layer LRU. We do not evaluate a per-layer LRU, which gives each request and layer its own partition as HiSparse does (Xie et al. 2026a), because it fails at the small quotas where pooling matters. An exact LRU cannot evict blocks that a pending plan selects, so each per-layer partition must fit its layer's distinct blocks of a step: up to 16.4K tokens per layer. A pooled partition needs only 0.7K per layer: it must hold every layer's sink and local blocks, but the worst-case selections of only the two layers in flight (2,844 blocks over 66 layers). Across 1,533 decode traces with 64K-512K-token histories, a request's busiest layer and step needs 9.2K tokens on average. At 8K, where both pooled policies stay within 8% of the 64K step time, per-layer partitions would overflow on 85% of traces.
+
+**为何不采用逐层 LRU.** 我们没有评测像 HiSparse (Xie 等, 2026a) 那样给每个请求的每一层单独分区的 LRU. 在共享池最能发挥作用的小配额下, 这种做法无法运行. 精确 LRU 不能淘汰尚未执行的计划所选中的块, 因此各层分区须能放下该层单步选中的所有不同块, 每层最多需要 16.4K 个 token. 共享分区平均每层只需 0.7K, 因为除所有层的汇聚块和局部块外, 只需容纳同时在途的两层在最坏情况下的选择 (66 层共 2844 块). 在历史长 64K 至 512K 的 1533 条解码记录中, 每请求最忙的层和步骤平均需要 9.2K 个 token. 配额为 8K 时, 两种共享策略的单步耗时比 64K 时增加不超过 8%, 逐层分区却会在 85% 的记录中溢出.
+
+<div class="paper-shared">
+
+![figure-15](/assets/images/posts/mflashkv/figure-15.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 15: Decode-step time breakdown at 64K- and 8K-token cache quotas. In (a, b), bar ends give the median step time over all decode ranks, and gray segments show the share spent on model computation and communication. (c) Exposed KV read time per step.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 15: 缓存配额为 64K 和 8K 个 token 时的解码单步耗时分解. (a, b) 柱端为各解码 rank 单步耗时中位数, 灰色段为模型计算与通信占比. (c) 每步未被掩盖的 KV 读取时间.</span>
+
+</div>
+
+Fetch schedules. Figure 15 keeps the selection Iℓ fixed and varies only when it is computed and fetched: just before layer ℓ(no lookahead); with selection overlapped with the source MoE block but fetches inline (0.5-layer); over the full 1.5-layer interval Aℓ of Equation 1 (MFlashKV); or with Janus-style prediction (He et al. 2026) dlayers ahead plus corrective reads for what it missed (Janus). MFlashKV hides 28-31 ms of selection, planning, and reading per step behind model computation and leaves 2.2-2.4 ms exposed (0.6-0.9 ms in KV reads, Figure 15(c)). Without lookahead, the same work lies on the critical path and a step takes 1.30× as long at 64K and 1.59× at 8K. Overlapping selection alone recovers little (1.23×, 1.52×): it removes 5.6 ms of exposed indexing, but planning and reading still run inline, so fetching needs the intervening layer.
+
+**取数调度.** 图 15 固定选择结果 Iℓ, 只改变计算和取数时机. 可在第 ℓ 层前立即执行 (无前瞻), 只让选择与源层 MoE 重叠而取数仍串行 (半层), 使用式 (1) 的完整 1.5 层窗口 (MFlashKV), 或按 Janus 的方法提前 d 层预测并补读遗漏块 (He 等, 2026). MFlashKV 每步用模型计算掩盖 28 至 31 ms 的选择, 规划和读取, 剩余 2.2 至 2.4 ms, 其中 KV 读取占 0.6 至 0.9 ms (图 15c). 无前瞻时同样的工作落在关键路径上, 64K 和 8K 时单步耗时分别为原来的 1.30 和 1.59 倍. 单独重叠选择只能降到 1.23 和 1.52 倍. 它省去 5.6 ms 索引耗时, 规划和读取仍串行执行, 所以取数需要利用中间的整层.
+
+Janus is the slowest (1.37× at 64K and 1.64× at 8K, alike for d = 1 and 2), for two reasons. First, its corrective pass (exact re-indexing, planning, and corrective reads) still sits on the critical path, exposing 25.5 ms per step at 64K and 33.5-35.9 ms at 8K, of which 9.4-9.7 ms and 19.0-22.1 ms are exposed KV reads (Figure 15(c)). Second, its predicted reads, about 70% of its read bytes, run beside model kernels and slow them down. At 8K, attention takes 1.5× as long and MoE kernels 1.3×, and ranks whose corrective reads finish early wait for the slowest one in MoE dispatch and combine. This is why Janus's model segment is longer, although it runs the same model. MFlashKV avoids both costs: attention consumes its early selection directly, and it reads only the blocks attention uses.
+
+Janus 最慢, 在 64K 和 8K 下分别为 1.37 倍和 1.64 倍, d 取 1 或 2 都相近. 原因有二. 第一, 纠正阶段的精确重检索, 规划和补读仍在关键路径上. 64K 时每步有 25.5 ms 无法掩盖, 8K 时为 33.5 至 35.9 ms, 其中 KV 读取分别占 9.4 至 9.7 ms 和 19.0 至 22.1 ms (图 15c). 第二, 预测读取占读取字节数约 70%, 与模型内核并行时会拖慢后者. 8K 时注意力耗时增至 1.5 倍, MoE 内核增至 1.3 倍, 先完成补读的 rank 在 MoE 分发和合并时还须等待最慢的 rank. 因此即便运行同一模型, Janus 的模型部分耗时也更长. MFlashKV 直接使用提前选择的结果, 只读注意力用到的块, 避免了这两项开销.
+
+## 8.4 模型质量与适配 (Model Quality and Adaptation)
+
+Setup and benchmarks. We evaluate model quality on MiniMax-M4 across three regimes matching the adaptation pipeline in Section 5.5: (1) training-free, which applies lookahead, 4× index compression, or both directly to an unadapted pre-trained checkpoint; (2) continued training, which adapts intermediate checkpoints to 2-layer pre-MoE lookahead (2-M) and 4× Softmax Pool; and (3) post-SFT, which compares three fine-tuned variants under the same recipe - Baseline without lookahead or compression, Lookahead with 2-layer pre-MoE lookahead, and MFlashKV, which combines Lookahead with 4× Softmax Pool. For pre-training and adaptation evaluations, we measure RULER (Hsieh et al. 2024), LongBio (Yang et al. 2025a), MRCR (OpenAI, 2025; Vodrahalli et al. 2024), perplexity (PPL) on held-out agent trajectories, and SWE-bench Verified (Jimenez et al. 2024). For post-SFT evaluation, we report accuracy on AIME (Mathematical Association of America, 2025), MMMU-Pro (Yue et al. 2025), and DeepSWE (Huang et al. 2026a). Additional model-level ablations and training analyses are detailed in MSA2 (Lai et al. 2026a).
+
+**设置与基准.** 我们按第 5.5 节的适配流程, 在三种条件下评估 MiniMax-M4 的模型质量. (1) 免训练, 在未经适配的预训练检查点上直接启用前瞻, 四倍索引压缩或同时启用两者. (2) 继续训练, 使中间检查点适应提前两层取 MoE 前状态 (2-M) 和四倍 Softmax Pool. (3) 监督微调后, 在相同微调方案下比较三个版本, 即不使用前瞻或压缩的基线, 使用两层 MoE 前前瞻的 Lookahead, 以及在 Lookahead 上加入四倍 Softmax Pool 的 MFlashKV. 预训练和适配评测使用 RULER (Hsieh 等, 2024), LongBio (Yang 等, 2025a), MRCR (OpenAI, 2025, Vodrahalli 等, 2024), 留出的智能体轨迹上的困惑度 (PPL) 和 SWE-bench Verified (Jimenez 等, 2024). 监督微调后报告 AIME (Mathematical Association of America, 2025), MMMU-Pro (Yue 等, 2025) 和 DeepSWE (Huang 等, 2026a) 的准确率. 更多模型消融和训练分析见 MSA2 (Lai 等, 2026a).
+
+<div class="paper-shared">
+
+<span class="paper-caption paper-lang-en" lang="en">Table 4: Training-free impact of lookahead and 4× index compression on the same unadapted early 32K pre-training checkpoint (matching Observations 2 and 3), evaluated on RULER-32K EM (%), agent-trajectory PPL, and SWE-bench Verified (%). Lookahead tap points (1-A, 2-M, and 2-A) follow Figure 5; Softmax Pool uses offline query-mean probes ˆqℓ; and 2-M + Softmax Pool is MFlashKV's selection design.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">表 4: 同一未经适配的早期 32K 预训练检查点上, 免训练前瞻和四倍索引压缩的影响 (对应观察 2 和 3). 指标为 RULER-32K 精确匹配率 (%), 智能体轨迹 PPL 和 SWE-bench Verified 准确率 (%). 取状态的位置见图 5. Softmax Pool 用离线查询均值作探针. 2-M 加 Softmax Pool 为 MFlashKV 的选择方案.</span>
+
+<div class="paper-table paper-lang-en" lang="en">
+
+|Variant|MK|QA-1|QA-2|VT|CWE|PPL↓|SWE|
+|---|---|---|---|---|---|---|---|
+|Baseline|81.8|69.0|50.8|99.1|63.3|1.19568|24.75|
+|1-A|74.8|66.4|51.0|99.2|58.1|1.19585|23.94|
+|2-M|70.2|62.6|50.0|98.3|51.1|1.19599|24.95|
+|2-A|70.0|61.8|50.2|98.6|53.3|1.19601|25.76|
+|AvgPool (4×)|28.2|55.8|48.8|60.5|55.8|1.19661|24.34|
+|Softmax Pool (4×)|53.2|64.8|48.0|90.2|54.2|1.19594|22.92|
+|2-M + Softmax Pool|32.8|56.0|45.4|88.6|48.5|1.19638|24.54|
+
+</div>
+
+<div class="paper-table paper-lang-zh" lang="zh-CN">
+
+|方案|MK|QA-1|QA-2|VT|CWE|PPL↓|SWE|
+|---|---|---|---|---|---|---|---|
+|基线|81.8|69.0|50.8|99.1|63.3|1.19568|24.75|
+|1-A|74.8|66.4|51.0|99.2|58.1|1.19585|23.94|
+|2-M|70.2|62.6|50.0|98.3|51.1|1.19599|24.95|
+|2-A|70.0|61.8|50.2|98.6|53.3|1.19601|25.76|
+|AvgPool (4×)|28.2|55.8|48.8|60.5|55.8|1.19661|24.34|
+|Softmax Pool (4×)|53.2|64.8|48.0|90.2|54.2|1.19594|22.92|
+|2-M + Softmax Pool|32.8|56.0|45.4|88.6|48.5|1.19638|24.54|
+
+</div>
+
+</div>
+
+Training-free sensitivity. Table 4 evaluates lookahead and index compression on the same unadapted early pre-training checkpoint, revealing three clear trends. First, lookahead alone leaves general language modeling, coding, and most long-context subtasks largely intact. Accuracy loss concentrates on selective retrieval tasks such as MK and CWE as selection moves further ahead, consistent with Observation 3. Second, index compression follows the same selective pattern while highlighting the value of query-aligned pooling: uniform 4× AvgPool severely collapses retrieval and variable tracking as noted in Observation 2, whereas initializing 4× Softmax Pool with offline query-mean probes ˆqℓ avoids this collapse and keeps PPL, variable tracking, and the remaining subtasks at high accuracy, leaving only a moderate drop on multi-key retrieval. Third, enabling 2-M lookahead and 4× Softmax Pool together without retraining still preserves PPL and SWE-bench Verified, yet compounds the retrieval drop on MK and CWE. Taken together, the bounded single-component degradation enables smooth mid-training switching without restarting from scratch, while the compounded retrieval loss motivates staged continued training to restore full accuracy.
+
+**免训练时的敏感性.** 表 4 在同一早期预训练检查点上评估前瞻和压缩, 呈现三个趋势. 第一, 只用前瞻基本不影响通用语言建模, 编程和多数长上下文子任务. 随着前瞻距离增加, 精度损失集中在 MK 和 CWE 等选择性检索任务上, 与观察 3 一致. 第二, 索引压缩也有类似的选择性影响, 并体现了与查询对齐的池化的价值. 如观察 2 所述, 四倍均匀 AvgPool 使检索和变量跟踪能力大幅下降. 用离线查询均值初始化四倍 Softmax Pool 的探针能避免这种情况, 保持良好的 PPL, 变量跟踪和其余子任务表现, 仅多键检索有一定下降. 第三, 未经重新训练同时启用 2-M 和四倍 Softmax Pool, PPL 与 SWE-bench Verified 仍保持稳定, MK 和 CWE 的检索损失却叠加了. 单项改动引起的退化有限, 使我们能在训练中途平稳切换, 无须从头开始. 两项叠加后的检索损失则促使我们分阶段继续训练以恢复精度.
+
+<div class="paper-shared">
+
+<span class="paper-caption paper-lang-en" lang="en">Table 5: Long-context benchmark recovery (%) during staged mid-training switching on later long-context checkpoints, first enabling 2-layer pre-MoE lookahead (2-M) and subsequently enabling 4× Softmax Pool. RULER-256K and RULER-512K report subtask averages. Initial denotes the first evaluation after switching; Recovered denotes the post-adaptation score.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">表 5: 在训练中途分阶段切换时, 后期长上下文检查点的基准成绩恢复情况 (%). 先启用两层 MoE 前前瞻 (2-M), 再启用四倍 Softmax Pool. RULER-256K 和 RULER-512K 报告子任务平均值. 初始值为切换后第一次评测成绩, 恢复值为适配后成绩.</span>
+
+<span class="paper-lang-zh" lang="zh-CN">译注: 原文称各项成绩恢复到切换前水平或更高. 表 5 中 RULER-512K 的恢复值为 78.2%, 比切换前的 78.5% 低 0.3 个百分点.</span>
+
+<div class="paper-table paper-lang-en" lang="en">
+
+|Adaptation|Benchmark|Pre-switch|Initial|Recovered|
+|---|---|---|---|---|
+|Lookahead (2-M)|RULER-32K MK|100.0|100.0|100.0|
+|Lookahead (2-M)|RULER-128K MK|98.0|97.6|99.8|
+|Softmax Pool (4×)|RULER-256K avg|79.5|76.8|79.9|
+|Softmax Pool (4×)|RULER-512K avg|78.5|70.2|78.2|
+|Softmax Pool (4×)|LongBio-512K|71.7|64.6|72.1|
+|Softmax Pool (4×)|MRCR-512K|10.5|11.0|10.8|
+
+</div>
+
+<div class="paper-table paper-lang-zh" lang="zh-CN">
+
+|适配方式|基准|切换前|初始值|恢复值|
+|---|---|---|---|---|
+|前瞻 (2-M)|RULER-32K MK|100.0|100.0|100.0|
+|前瞻 (2-M)|RULER-128K MK|98.0|97.6|99.8|
+|Softmax Pool (4×)|RULER-256K 平均值|79.5|76.8|79.9|
+|Softmax Pool (4×)|RULER-512K 平均值|78.5|70.2|78.2|
+|Softmax Pool (4×)|LongBio-512K|71.7|64.6|72.1|
+|Softmax Pool (4×)|MRCR-512K|10.5|11.0|10.8|
+
+</div>
+
+</div>
+
+Continued training and recovery. Adapting MiniMax-M4 midway through training requires no reset of optimizer states or learning-rate schedules. For both 2-layer pre-MoE lookahead and 4× Softmax Pool (with offline query-mean initialization), LM loss remains continuous across the switch - matchedbatch loss under lookahead differs by only 0.002 - while the global gradient norm exhibits a brief spike as the Index Branch adapts before decaying back to its pre-switch level. Table 5 summarizes the corresponding long-context benchmark recovery across both mid-training switches on later long-context checkpoints. Under lookahead, RULER-32K MK stays saturated at 100.0%, while RULER-128K MK dips slightly from 98.0% to 97.6% before climbing to 99.8%. Under 4× Softmax Pool, RULER-256K, RULER-512K, and LongBio-512K recover from their initial post-switch dip within ~420B tokens to match or exceed pre-switch accuracy, while MRCR-512K remains stable throughout.
+
+**继续训练与恢复.** 在训练中途适配 MiniMax-M4 无须重置优化器状态或学习率调度. 切换至两层 MoE 前前瞻或四倍 Softmax Pool (以离线查询均值初始化) 时, 语言模型损失均保持连续. 前瞻下相同批次的损失仅相差 0.002. 索引分支适配时全局梯度范数短暂上冲, 随后回落到切换前水平. 表 5 汇总了两次切换在后期长上下文检查点上的恢复情况. 启用前瞻后, RULER-32K MK 保持 100.0%, RULER-128K MK 从 98.0% 略降至 97.6% 后升至 99.8%. 启用四倍 Softmax Pool 后, RULER-256K, RULER-512K 和 LongBio-512K 起初下降, 在约 4200 亿个 token 内恢复到切换前水平或更高, MRCR-512K 始终稳定.
+
+<div class="paper-shared">
+
+<span class="paper-caption paper-lang-en" lang="en">Table 6: Post-SFT accuracy (%) across reasoning, multimodal, and long-horizon coding benchmarks. Lookahead: 2-layer pre-MoE lookahead (2-M); MFlashKV: Lookahead plus 4× Softmax Pool.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">表 6: 监督微调后在推理, 多模态和长程编程基准上的准确率 (%). Lookahead 为两层 MoE 前前瞻 (2-M), MFlashKV 在此基础上加入四倍 Softmax Pool.</span>
+
+<div class="paper-table paper-lang-en" lang="en">
+
+|Benchmark|Context (P50/P95)|Baseline|Lookahead Only|MFlashKV|
+|---|---|---|---|---|
+|AIME (Mathematical Association of America, 2025)|6.5K / 58K|87.39|91.32|88.52|
+|MMMU-Pro (Yue et al. 2025)|2.9K / 25K|73.86|74.23|73.37|
+|DeepSWE (Huang et al. 2026a)|294K / 440K|40.22|40.22|43.48|
+
+</div>
+
+<div class="paper-table paper-lang-zh" lang="zh-CN">
+
+|基准|上下文 (P50/P95)|基线|仅前瞻|MFlashKV|
+|---|---|---|---|---|
+|AIME (Mathematical Association of America, 2025)|6.5K / 58K|87.39|91.32|88.52|
+|MMMU-Pro (Yue 等, 2025)|2.9K / 25K|73.86|74.23|73.37|
+|DeepSWE (Huang 等, 2026a)|294K / 440K|40.22|40.22|43.48|
+
+</div>
+
+</div>
+
+Post-SFT quality. Table 6 evaluates downstream quality after supervised fine-tuning under an identical recipe across mathematical reasoning, multimodal understanding, and long-horizon software engineering. Across short- and medium-context benchmarks, both Lookahead and MFlashKV remain on par with Baseline, with MFlashKV staying within −0.49 to +1.13 percentage points on AIME and MMMU-Pro. Crucially, on DeepSWE, where multi-turn coding trajectories span hundreds of thousands of tokens and sparse block selection is heavily exercised, MFlashKV achieves the highest accuracy among the three variants, exceeding both Baseline and Lookahead by 3.26 percentage points. Overall, these results confirm that co-designing the model with 2-layer lookahead and 4× Softmax Pool preserves end-to-end downstream capability across both general and long-context agentic workloads.
+
+**监督微调后的质量.** 表 6 在相同监督微调方案下评估数学推理, 多模态理解和长程软件工程任务. 在短中上下文基准上, Lookahead 和 MFlashKV 都与基线相当. MFlashKV 在 AIME 和 MMMU-Pro 上相对基线的差值介于 -0.49 至 +1.13 个百分点之间. DeepSWE 的多轮编程轨迹长达数十万个 token, 频繁使用稀疏选块. MFlashKV 在三个版本中准确率最高, 比基线和 Lookahead 都高 3.26 个百分点. 总体来看, 两层前瞻与四倍 Softmax Pool 的协同设计保留了模型在通用任务和长上下文智能体负载上的端到端下游能力.
+
+## 8.5 GPU 驱动的 SSD 访问与扩展性 (GPU-Driven SSD Access and Scaling)
+
+The I/O engine batches a layer's KV misses to amortize remote coordination and separates submission from completion so that GPU processors are available to model kernels while the SSDs service the reads. Figure 16 characterizes these two design choices. In panels (a) and (b), one GPU reads 4 KiB blocks from SSDs on a second node. We use small, pre-read working sets to focus on transport and queue-control costs. Separate experiments measure aggregate bandwidth and concurrency.
+
+I/O 引擎将同一层缺失的 KV 块批量处理以分摊远程协调开销, 将提交与完成分离, 让 SSD 处理读取时 GPU 处理器可供模型内核使用. 图 16 评估了这两项设计. 在图 16a 和 16b 中, 一块 GPU 从另一节点的 SSD 读取 4 KiB 块. 为聚焦传输和队列控制成本, 我们使用预先读过的小工作集. 聚合带宽和并发度另做实验.
+
+Batching lowers the amortized cost of remote reads. The GPU submits multiple NVMe commands with a single SQ-tail doorbell update per queue batch. On one remote SSD, batches of 64 and 192 reads take only 2.1× and 3.9× as long as a single read, respectively (Figure 16(a)). For 64 reads, this corresponds to an amortized time of 2.14 μs per block, compared with 65.6 μs for a single read. Spreading the work across eight SSDs at the same 64 reads per drive increases the batch size eightfold, from 64 to 512 reads, while whole-batch latency rises from 137.02 to 176.13 μs. Across repeated batches, the eight drives deliver 6.1× the single-drive throughput, or 76% of ideal linear scaling. For comparison, at 128 requests per decode rank, the serving workload reads 205.9 MB per rank per step (Figure 14(b)). This averages about 760 blocks per offloaded layer, or 24 reads per SSD per layer across 32 drives.
+
+**批量处理降低远程读取的分摊成本.** 每个队列每批只更新一次 SQ 尾门铃, 即可提交多条 NVMe 命令. 在一块远端 SSD 上, 64 次和 192 次读取组成的批次分别只需单次读取耗时的 2.1 和 3.9 倍 (图 16a). 64 次时每块分摊 2.14 μs, 单次读取则需 65.6 μs. 保持每盘 64 次, 将工作分到八块 SSD, 批次从 64 次扩大八倍到 512 次, 整批延迟从 137.02 μs 升至 176.13 μs. 重复提交时八盘吞吐量达单盘的 6.1 倍, 相当于理想线性扩展的 76%. 作为参照, 每解码 rank 有 128 个请求时, 每个 rank 每步读取 205.9 MB (图 14b), 平均每卸载层约 760 块, 分到 32 块盘后每盘每层约 24 次读取.
+
+Time spent in submission and completion. Once the GPU submits a batch, the SSDs service the reads independently, allowing the GPU to defer finish until the model needs the KV pages. Figure 16(b) measures the two calls in a standalone I/O microbenchmark with 150 reads across eight remote SSDs. All three percentages use the same reference: the median elapsed time from the start of submission to the return of finish when no delay is inserted between the calls (110.11 μs). Submission takes 16.22 μs (15% of this reference). The median duration of finish is 91.52 μs (83%) when invoked immediately after submission and 43.01 μs (39%) when invoked after a synthetic 500 μs delay. In both cases, timing of finish begins when the call is invoked.
+
+**提交与完成耗时.** GPU 提交批次后 SSD 独立处理读取, GPU 可以把 finish 推迟到模型需要 KV 页时. 图 16b 在独立 I/O 微基准中测量这两次调用, 共对八块远端 SSD 发起 150 次读取. 三个百分比都以两次调用间不插入延迟时, 从提交开始到 finish 返回的总耗时中位数 (110.11 μs) 为基准. 提交耗时 16.22 μs (15%). 提交后立即调用 finish, 其中位耗时为 91.52 μs (83%). 人为延迟 500 μs 再调用, 则为 43.01 μs (39%). 两种情况下都从调用 finish 时开始计时.
+
+<div class="paper-shared">
+
+![figure-16](/assets/images/posts/mflashkv/figure-16.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 16: Cross-node transport for KV prefetching. (a) Whole-batch latency relative to one 4 KiB read from a remote SSD. We vary the batch size on one SSD or fix 64 reads per SSD and vary the number of SSDs. (b) Median call durations for 150 reads across eight remote SSDs, normalized to the median whole-batch latency with no delay (dashed line, 110.11 μs). Submission takes 15%, and finish takes 83% when called immediately or 39% when called 500 μs later. (c) The line shows time saved per decode step by deferring completion. The bars express this saving as a percentage of measured decode-step time with SSD-backed KV.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 16: KV 预取的跨节点传输. (a) 整批延迟相对远端 SSD 单次读取 4 KiB 的倍数. 改变单盘批量, 或固定每盘 64 次读取并改变盘数. (b) 八块远端 SSD 上 150 次读取的调用耗时中位数, 按无延迟时整批延迟中位数 (虚线, 110.11 μs) 归一化. 提交占 15%, 立即调用 finish 占 83%, 延迟 500 μs 调用占 39%. (c) 折线为推迟完成每步节省的时间, 柱形为其占 SSD 存储 KV 时实测解码单步耗时的比例.</span>
+
+</div>
+
+Effect on concurrent model computation. We measure layer 31's forward time while prefetching KV for layer 32, using the same read batch and compute kernels in both schedules. One schedule launches finish immediately after issue. The other defers finish to its usual point in the forward pass, leaving GPU processors available to model kernels during the intervening SSD service. Across six batch sizes from 10 to 128 requests per rank, deferring completion reduces median layer-31 forward time by 16.0-75.2 μs (2.8-5.6%). Assuming the same saving at each of the 66 offloaded layers, we estimate a saving of 1.1-5.0 ms per decode step, or 2.7-4.4% of measured SSD step time (Figure 16(c)).
+
+**对并发模型计算的影响.** 我们在为第 32 层预取 KV 时测量第 31 层前向耗时. 两种调度使用相同的读取批次和计算内核. 一种在 issue 后立即启动 finish, 另一种推迟至前向过程中通常执行 finish 的位置, 让模型内核在 SSD 服务期间利用 GPU 处理器. 在每个 rank 从 10 到 128 个请求的六种批量下, 推迟完成让第 31 层前向耗时中位数减少 16.0 至 75.2 μs (2.8% 至 5.6%). 假设 66 个卸载层每层节省相同时间, 估计每步可节省 1.1 至 5.0 ms, 占 SSD 方案实测单步耗时的 2.7% 至 4.4% (图 16c).
+
+Effect of chained submission. On the 150-read, eight-SSD workload of Figure 16(b), we compare two submission protocols. The baseline waits for the submission-queue (SQ) readback before posting the doorbell write. Chained submission posts the SQ write, ordering readback, and doorbell write as one ordered chain. Median submission time falls from 55.26 to 16.22 μs, a 3.4× speedup. With issue and finish called back to back in both versions, median whole-batch latency falls from 151.39 to 110.11 μs, a 27% reduction.
+
+**链式提交的影响.** 在图 16b 的八盘 150 次读取负载下, 我们比较两种提交协议. 基线等待提交队列 (SQ) 回读后才提交门铃写. 链式提交把 SQ 写, 用于保证顺序的回读和门铃写作为一条有序链提交. 提交耗时中位数从 55.26 μs 降至 16.22 μs, 加速 3.4 倍. 两个版本都紧接着调用 issue 和 finish 时, 整批延迟中位数从 151.39 μs 降至 110.11 μs, 降幅 27%.
+
+Aggregate bandwidth. In a separate single-node test, each GPU uses its affinity NIC and each SSD has a dedicated target NIC. Reads cover a 64 GiB initialized window per SSD. With two in-flight batches of four QPs each per GPU-SSD pair, bandwidth grows 7.92× from one SSD to eight, reaching 99.0% of linear scaling (Figure 17(a)).
+
+**聚合带宽.** 在另一个单节点测试中, 每块 GPU 使用与自身亲和的网卡, 每块 SSD 有专用目标网卡. 每盘读取范围为已初始化的 64 GiB 窗口. 每对 GPU 和 SSD 同时保持两个在途批次, 每批四个队列对 (QP). 从一盘扩至八盘, 带宽增至 7.92 倍, 达到线性扩展的 99.0% (图 17a).
+
+Cross-node concurrency. A paced test increases the configuration from 1 to 32 GPUs and SSDs. Up to eight GPUs access local-node SSDs; larger configurations rotate destination nodes under a balanced schedule. Each GPU reads 512 random 4 KiB blocks (2 MiB) per batch at a nominal 1 ms period, using four QPs per pair, queue depth 512, and RR arbitration. Each GPU performs 500 warm-up calls and 20,000 measured calls per round; reported percentiles are medians across three rounds. From 1 to 32 GPUs and SSDs, P50/P99 batch service latency increases by only 6.6%/4.4%; from eight local-node GPUs and SSDs to 32 across nodes, the increases are 1.6%/1.2%. Across 5.22 million measured calls, there are no I/O or data-validation errors and no service times above 5 ms.
+
+**跨节点并发.** 定节拍测试将 GPU 和 SSD 数量各从 1 增至 32. 不超过八块 GPU 时访问本节点 SSD, 更大配置按均衡调度轮换目标节点. 每块 GPU 按标称 1 ms 周期, 每批随机读取 512 个 4 KiB 块 (2 MiB). 每对设备使用四个 QP, 队列深度 512, 采用轮询仲裁. 每轮每块 GPU 预热 500 次, 正式测量 20000 次. 报告的分位数取三轮中位数. GPU 和 SSD 从各 1 块增至各 32 块时, 批次服务延迟 P50 和 P99 仅上升 6.6% 和 4.4%. 从本地各 8 块增至跨节点各 32 块, 增幅为 1.6% 和 1.2%. 共 522 万次测量中, 没有 I/O 错误或数据校验错误, 也没有服务耗时超过 5 ms 的情况.
+
+<div class="paper-shared">
+
+![figure-17](/assets/images/posts/mflashkv/figure-17.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 17: Storage scaling. (a) Aggregate bandwidth (line, left axis) and linear efficiency (bars, right axis; 98-100%). (b) P50/P90/P99 batch service latency as GPU/SSD counts grow together.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 17: 存储扩展性. (a) 聚合带宽 (折线, 左轴) 和线性扩展效率 (柱形, 右轴, 98% 至 100%). (b) GPU 和 SSD 数量同步增加时的批次服务延迟 P50, P90 和 P99.</span>
+
+</div>
+
+The paced generator skips missed launch periods, and timing starts after admission. Thus the concurrency results demonstrate stable post-admission service latency, not linear sustained throughput or guaranteed model deadlines.
+
+定节拍发生器会跳过错过的发起周期, 计时从请求获准进入后开始. 因此并发实验表明请求获准进入后的服务延迟稳定, 无法据此推断持续吞吐量线性增长, 也无法保证模型总能在截止时间前完成.
+
+# 9. 讨论 (Discussion)
+
+<div class="paper-shared">
+
+![figure-18](/assets/images/posts/mflashkv/figure-18.png)
+
+<span class="paper-caption paper-lang-en" lang="en">Figure 18: SSD attachment in an eight-GPU server. (a) Host-attached SSDs and GPUs occupy separate PCIe branches. (b) The proposed layout connects SSDs to the paired NIC's PCIe switch. Orange links trace the peer path to the GPU.</span>
+
+<span class="paper-caption paper-lang-zh" lang="zh-CN">图 18: 八块 GPU 的服务器中 SSD 的连接方式. (a) 主机直连 SSD 和 GPU 位于不同 PCIe 分支. (b) 建议的布局将 SSD 接入配对网卡上的 PCIe 交换机. 橙色连线为通向 GPU 的点对点路径.</span>
+
+</div>
+
+Why use an HBM-SSD hierarchy? In an HBM-DRAM-SSD hierarchy, a discrete GPU fetches data across PCIe even on a host DRAM cache hit. At a given PCIe generation, the lane count on the narrowest link caps the bandwidth the GPU can obtain from either host DRAM or an SSD array. DRAM serves individual reads faster. With comparable PCIe links, enough drives, and enough independent reads in flight, an SSD array can approach the same bandwidth ceiling. For workloads that can sustain this parallelism and tolerate SSD read latency, we keep the active working set in HBM and the remaining data on SSDs. This two-tier design simplifies the KV storage architecture.
+
+**为什么采用 HBM 和 SSD 两级存储?** 在 HBM, DRAM 和 SSD 三级存储中, 即使主机 DRAM 缓存命中, 独立 GPU 也要通过 PCIe 取数. 在同一代 PCIe 下, 无论访问主机 DRAM 还是 SSD 阵列, 最窄链路的通道数都限定了 GPU 可获得的带宽. DRAM 单次读取更快. 如果 PCIe 链路相当, 盘数和相互独立的在途读请求足够多, SSD 阵列就能接近同样的带宽上限. 对能够维持这种并行度并容忍 SSD 读取延迟的负载, 我们把活跃工作集放在 HBM, 其余数据放在 SSD. 两级设计简化了 KV 存储架构.
+
+Where host-attached SSDs fall short. In the eight-GPU server in Figure 18(a), eight ×4 SSDs expose 32 PCIe lanes, while eight ×16 GPU interfaces expose 128. At the same PCIe generation, the SSD interfaces offer one quarter of the aggregate peak bandwidth of the GPU interfaces used to access host DRAM. The placement of the drives also lengthens the path. Traffic from a GPU's paired NIC to a host-attached SSD crosses the CPU root complex to reach the storage branch.
+
+**主机直连 SSD 的局限.** 图 18a 的八卡服务器中, 八块 ×4 SSD 共提供 32 条 PCIe 通道, 八个 ×16 GPU 接口则有 128 条. 同一代 PCIe 下, SSD 接口的总峰值带宽只有 GPU 访问主机 DRAM 所用接口的四分之一. 硬盘位置也拉长了路径. GPU 配对网卡发往主机直连 SSD 的流量要经过 CPU 根复合体才能抵达存储分支.
+
+Attaching SSDs to each GPU's paired NIC. We propose routing storage lanes from the PCIe switch on each paired NIC to the drive bays (Figure 18(b)). With peer routing enabled, an SSD can reach the GPU through the on-card and server PCIe switches, bypassing the CPU root complex. In the proposed layout, each NIC reserves 16 downstream PCIe lanes for four ×4 NVMe SSDs. With a suitable backplane, an eight-GPU server could thus attach up to 32 SSDs and let designers choose the SSD-to-GPU ratio to suit different workloads and offloading strategies.
+
+**将 SSD 接到每块 GPU 的配对网卡.** 我们建议从每块配对网卡的 PCIe 交换机引出存储通道连接硬盘背板 (图 18b). 启用点对点路由后, SSD 可以经板载和服务器 PCIe 交换机直达 GPU, 绕过 CPU 根复合体. 在建议布局中, 每块网卡预留 16 条下行 PCIe 通道连接四块 ×4 NVMe SSD. 搭配合适的背板, 八卡服务器最多可连接 32 块 SSD, 设计者可按负载和卸载策略选择 SSD 与 GPU 的比例.
+
+# 10. 相关工作 (Related Work)
+
+Sparse attention and early selection. Sparse attention ranges from static windows (Beltagy et al. 2020; Xiao et al. 2024) and inference-time scoring or eviction (Lee et al. 2024; Li et al. 2024; Tang et al. 2024; Zhang et al. 2023) to selection learned with the model (Lai et al. 2026b; Liu et al. 2025a). To expose reads before use, prior work reuses selections across steps (Liu et al. 2026b; Zheng et al. 2026) or layers (Bai et al. 2026; Zan et al. 2026), speculates from earlier states (He et al. 2026; Liang et al. 2026), or lags the indexer by one layer (Dilbaz et al. 2026). These either leave corrective reads on the critical path, lose long-range retrieval, or leave too little slack to hide both indexing and remote SSD reads. MFlashKV instead trains each layer's indexer with 2-layer lookahead, so attention consumes the early selection directly without correction, and compresses the index so that it stays resident in HBM and fits within the MoE interval.
+
+**稀疏注意力与提前选择.** 稀疏注意力包括静态窗口 (Beltagy 等, 2020, Xiao 等, 2024), 推理时打分或淘汰 (Lee 等, 2024, Li 等, 2024, Tang 等, 2024, Zhang 等, 2023), 以及与模型共同学习的选择机制 (Lai 等, 2026b, Liu 等, 2025a). 为在使用前确定读取内容, 已有工作跨步骤 (Liu 等, 2026b, Zheng 等, 2026) 或跨层 (Bai 等, 2026, Zan 等, 2026) 复用选择, 根据早期状态推测 (He 等, 2026, Liang 等, 2026), 或将索引器错开一层 (Dilbaz 等, 2026). 这些方法有的仍在关键路径上补读, 有的损害远距离检索能力, 有的余量太小, 无法同时掩盖索引和远程 SSD 读取. MFlashKV 训练各层索引器提前两层选择, 注意力直接使用提前选择的结果, 无须纠正. 压缩后的索引常驻 HBM, 扫描能在 MoE 时段内完成.
+
+KV offloading for sparse attention. HiSparse (Xie et al. 2026a), ECHO (Liu et al. 2026a), ESS (Chen et al. 2025), and retrieval-based decoders (Chen et al. 2026b; Sun et al. 2025) keep the full history in host DRAM, whose cost and capacity limit retention (Section 2). SolidAttention (Zheng et al. 2026) and Janus (He et al. 2026) use local SSDs but keep the model fixed, relying on step reuse or speculation with corrective reads. MFlashKV instead serves a disaggregated remote SSD pool without a DRAM tier.
+
+**稀疏注意力的 KV 卸载.** HiSparse (Xie 等, 2026a), ECHO (Liu 等, 2026a), ESS (Chen 等, 2025) 和基于检索的解码器 (Chen 等, 2026b, Sun 等, 2025) 在主机 DRAM 中保留完整历史, 保留量受其成本和容量限制 (第 2 节). SolidAttention (Zheng 等, 2026) 和 Janus (He 等, 2026) 使用本地 SSD 并固定模型, 依赖跨步复用或推测后补读. MFlashKV 使用独立的远端 SSD 池, 省去了 DRAM 存储层.
+
+KV storage for disaggregated serving. Mooncake (Qin et al. 2025), LMCache (Liu et al. 2025b), Strata (Xie et al. 2026b), FlatCake (Huang et al. 2026b), and Tutti (Qiu et al. 2026a) manage dense KV across HBM, DRAM, and SSDs for prefix reuse and prefill-decode disaggregation (Patel et al. 2024; Zhong et al. 2024), where read sets are known before execution. Sparse attention breaks this assumption, since each layer's reads depend on its hidden state.
+
+**分离式推理的 KV 存储.** Mooncake (Qin 等, 2025), LMCache (Liu 等, 2025b), Strata (Xie 等, 2026b), FlatCake (Huang 等, 2026b) 和 Tutti (Qiu 等, 2026a) 跨 HBM, DRAM 和 SSD 管理稠密 KV, 支持前缀复用和预填充与解码分离 (Patel 等, 2024, Zhong 等, 2024). 这些场景执行前就知道读集. 稀疏注意力打破了这一假设, 每层要读什么取决于隐藏状态.
+
+GPU-initiated storage access. BaM (Qureshi et al. 2023), GoFS (Li et al. 2025a), AGILE (Yang et al. 2025b), and CoPilotIO (Chen et al. 2026a) let GPUs drive local NVMe queues, while remote SSDs are reached through NVMe-oF (NVIDIA, 2025) or CPU relays (Qiu et al. 2026a). MFlashKV's GPU-driven I/O engine extends GPU-initiated access across nodes via one-sided RDMA to remote queues and doorbells, with no per-I/O CPU work at either endpoint.
+
+**GPU 发起的存储访问.** BaM (Qureshi 等, 2023), GoFS (Li 等, 2025a), AGILE (Yang 等, 2025b) 和 CoPilotIO (Chen 等, 2026a) 允许 GPU 驱动本地 NVMe 队列. 远端 SSD 则通过 NVMe-oF (NVIDIA, 2025) 或 CPU 中转访问 (Qiu 等, 2026a). MFlashKV 的 GPU 驱动 I/O 引擎通过单边 RDMA 访问远端队列和门铃, 将 GPU 发起的访问扩展到节点之间, 两端均无须 CPU 逐条处理 I/O.
+
+# 11. 结论 (Conclusion)
+
+Serving long-horizon, multi-turn agents at scale demands retaining tens of terabytes of KV histories that outgrow GPU HBM and are prohibitively costly in host DRAM, yet treating the model as a black box leaves disaggregated SSDs too slow for sparse attention. We presented MFlashKV, a model-storage co-design that turns context-selection timing and granularity into joint design choices across the model and storage stack, serving sparse attention directly from an HBM-SSD hierarchy without a host-DRAM tier. A trained 2-layer lookahead exposes each layer's exact read set early, eliminating re-indexing and corrective reads while opening a 1.5-layer window behind model computation. Within that window, learned Softmax Pool FP4 compression keeps full indices resident in HBM, a 4 KiB page-aligned shared-KV layout maps each miss to one SSD read, a prefill-warmed global LRU planner bounds miss bursts, and a execution-graph-integrated, GPU-driven RDMA-NVMe engine batches cross-node reads without per-I/O CPU work or resident GPU polling. On the 3T-parameter-class MiniMax-M4 replaying production agentic sessions, MFlashKV preserves model accuracy while achieving HBM-level serving performance directly from SSDs: it scales beyond HBM and host-DRAM limits to sustain 1.25-1.39× higher throughput under a 25 ms median-TPOT target than DRAM-backed and HBM-only baselines, and delivers 1.5-1.8× the throughput of Janus at 48-52% lower median TPOT - turning disaggregated SSD pools into a first-class memory tier for agentic LLM serving.
+
+大规模服务长程多轮智能体需要保留数十 TB 的历史 KV, 超出 GPU HBM 容量, 用主机 DRAM 存储又过于昂贵. 将模型视为黑盒时, 独立 SSD 对稀疏注意力而言又太慢. 我们提出的 MFlashKV 将选择上下文的时机和粒度交由模型与存储栈共同设计, 直接用 HBM 和 SSD 两级存储服务稀疏注意力, 省去主机 DRAM 层. 训练好的两层前瞻机制提前给出各层确切读集, 省去重新检索和补读, 并在模型计算期间留出 1.5 层的窗口. 在这个窗口内, 可学习的 Softmax Pool 和 FP4 压缩使完整索引常驻 HBM, 按 4 KiB 页对齐的共享 KV 布局让每次未命中只需读一次 SSD, 由预填充预热的全局 LRU 规划器限制突发未命中数量, 集成到执行图中的 GPU 驱动 RDMA-NVMe 引擎批量执行跨节点读取, 无须 CPU 逐次处理 I/O 或 GPU 常驻轮询. 在 3 万亿参数级的 MiniMax-M4 上回放生产智能体会话时, MFlashKV 保持了模型精度, 直接从 SSD 取数也达到 HBM 级服务性能. 它突破了 HBM 和主机 DRAM 容量限制, 在 TPOT 中位数不超过 25 ms 时, 吞吐量达到 DRAM 和纯 HBM 基线的 1.25 至 1.39 倍. 相对 Janus, 吞吐量为其 1.5 至 1.8 倍, TPOT 中位数降低 48% 至 52%, 使独立 SSD 池成为智能体大模型服务可直接使用的存储层.
+
+# 12. 参考文献 (References)
+
+<div class="paper-shared">
+
+Yushi Bai, Qian Dong, Ting Jiang, et al. IndexCache: Accelerating sparse attention via cross-layer index reuse. arXiv preprint arXiv: 2603.12201, 2026.
+
+Iz Beltagy, Matthew E. Peters, and Arman Cohan. Longformer: The long-document transformer. arXiv: 2004.05150, 2020.
+
+Guanyi Chen, Qi Chen, Shu Yin, and Jian Zhang. CoPilotIO: CPU as a co-pilot for GPU I/O to free GPU compute. In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI), pages 1479-1494, 2026a.
+
+Xinhang Chen, Chao Zhang, Jiahuan He, et al. ESS: An offload-centric latent-cache management architecture for DeepSeek-V3.2-Exp. arXiv preprint arXiv: 2512.10576, 2025.
+
+Y. Chen et al. RetroInfer: A vector storage engine for scalable long-context LLM inference. Proceedings of the VLDB Endowment (PVLDB), 19(5): 1016-1031, 2026b.
+
+DeepSeek-AI. DeepSeek-V4.1-Flash: Pushing the limits of KV cache compression. https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash, 2026a.
+
+DeepSeek-AI. DeepSeek-V4: Towards highly efficient million-token context intelligence. arXiv preprint arXiv: 2606.19348, 2026b.
+
+Serdarcan Dilbaz, Arjun Krishna, Kiran Kamble, and Daniel M. Bikel. Multi-layer indexer: Overlapping selection and attention in DeepSeek sparse attention. arXiv preprint arXiv: 2611.03768, 2026.
+
+GLM-5 Team, Aohan Zeng, Xin Lv, et al. GLM-5: From vibe coding to agentic engineering. arXiv preprint arXiv: 2602.15763, 2026.
+
+Shengyue Guan, Jindong Wang, Jiang Bian, Bin Zhu, Jian-Guang Lou, and Haoyi Xiong. Evaluating LLM-based agents for multi-turn conversations: A survey. arXiv preprint arXiv: 2503.22458, 2025.
+
+Wenhao He, Ping Zhang, Xiaohe Hu, et al. Efficient agentic LLM serving over SSD-based sparse KV storage. arXiv preprint arXiv: 2609.36938, 2026.
+
+Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, et al. RULER: What's the real context size of your long-context language models? In First Conference on Language Modeling (COLM), 2024.
+
+Wenqi Huang, Charley Lee, Leonard Tng, and Serena Ge. DeepSWE: Measuring frontier coding agents on original, long-horizon engineering tasks. arXiv preprint arXiv: 2607.07946, 2026a.
+
+Xin Huang, Teng Ma, Zhuoran Li, et al. FlatCake: A flat KVCache storage architecture for LLM serving. arXiv preprint arXiv: 2610.38355, 2026b.
+
+Carlos E. Jimenez, John Yang, Alexander Wettig, et al. SWE-bench: Can language models resolve real-world GitHub issues? In International Conference on Learning Representations (ICLR), 2024.
+
+Xunhao Lai, Vito Zhang, Yufeng Yang, et al. MiniMax sparse attention 2: Hardware-efficient long-context modeling at frontier scale. Technical report, 2026a.
+
+Xunhao Lai et al. MiniMax sparse attention. arXiv preprint arXiv: 2606.13392, 2026b.
+
+Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. InfiniGen: Efficient generative inference of large language models with dynamic KV cache management. In 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI), pages 155-172, 2024.
+
+Shaobo Li, Yirui Eric Zhou, Yuqi Xue, Yuan Xu, and Jian Huang. Managing scalable direct storage accesses for GPUs with GoFS. In Proceedings of the ACM SIGOPS 31st Symposium on Operating Systems Principles (SOSP), pages 979-995, 2025a.
+
+Yubo Li, Xiaobin Shen, Yidi Miao, et al. Beyond single-turn: A survey on multi-turn interactions with large language models. arXiv preprint arXiv: 2504.04717, 2025b.
+
+Yuhong Li, Yingbing Huang, Bowen Yang, et al. SnapKV: LLM knows what you are looking for before generation. In Advances in Neural Information Processing Systems (NeurIPS), 2024.
+
+Zuning Liang, Zhiyi Yao, Qi Chen, et al. DualDecoder: Accelerate long context LLM inference by predictive prefetch. arXiv preprint arXiv: 2607.26475, 2026.
+
+Aixin Liu, Aoxue Mei, Bangcai Lin, et al. DeepSeek-V3.2: Pushing the frontier of open large language models. arXiv preprint arXiv: 2512.02556, 2025a.
+
+Guangda Liu, Wenhao Chen, Chengwei Li, et al. ECHO: Efficient KV cache offloading with lossless prefetching for serving native sparse attention LLMs. In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI), pages 17-37, 2026a.
+
+Guangda Liu, Chengwei Li, Zhenyu Ning, et al. FreeKV: Boosting KV cache retrieval for efficient LLM inference. In International Conference on Learning Representations (ICLR), 2026b.
+
+Yuhan Liu, Yihua Cheng, Jiayi Yao, et al. LMCache: An efficient KV cache layer for enterprise-scale LLM inference. arXiv preprint arXiv: 2510.09665, 2025b.
+
+Enzhe Lu, Zejun Jiang, Jingyuan Liu, et al. MoBA: Mixture of block attention for long-context LLMs. arXiv preprint arXiv: 2502.13189, 2025.
+
+Mathematical Association of America. American Invitational Mathematics Examination (AIME) 2025. https://maa.org/maa-invitational-competitions/, 2025.
+
+NVIDIA. GPUDirect Storage overview guide. https://docs.nvidia.com/gpudirect-storage/, 2025.
+
+OpenAI. OpenAI MRCR: Multi-round co-reference resolution evaluation. https://huggingface.co/datasets/openai/mrcr, 2025.
+
+Pratyush Patel, Esha Choukse, Chaojie Zhang, et al. Splitwise: Efficient generative LLM inference using phase splitting. In Proceedings of the 51st Annual International Symposium on Computer Architecture (ISCA), 2024.
+
+Ruoyu Qin, Zheming Li, Weiran He, et al. Mooncake: Trading more storage for less computation - a KVCache-centric architecture for serving LLM chatbot. In 23rd USENIX Conference on File and Storage Technologies (FAST), 2025.
+
+Shi Qiu, Yifan Hu, Xintao Wang, et al. Tutti: Making SSD-backed KV cache practical for long-context LLM serving. arXiv preprint arXiv: 2605.03375, 2026a.
+
+Zihan Qiu, Zekun Wang, Xiao Li, et al. On the design of Qwen3.8-Next architecture: Evaluation, efficiency, and training stability. arXiv preprint arXiv: 2608.30320, 2026b.
+
+Zaid Qureshi, Vikram Sharma Mailthody, Isaac Gelado, et al. GPU-initiated on-demand highthroughput storage access in the BaM system architecture. In Proceedings of the 28th ACM International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS), pages 325-339, 2023.
+
+Hanshi Sun, Li-Wen Chang, Wenlei Bao, et al. ShadowKV: KV cache in shadows for high-throughput long-context LLM inference. In Proceedings of the 42nd International Conference on Machine Learning (ICML), 2025.
+
+Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. Quest: Query-aware sparsity for efficient long-context LLM inference. In Proceedings of the 41st International Conference on Machine Learning (ICML), pages 47901-47911, 2024.
+
+Lei Tian and Wenhao Gu. GNoF: A low-SM-overhead GPU-native NVMe-over-fabrics completion path for data-intensive GPU workloads. arXiv preprint arXiv: 2611.21288, 2026.
+
+Kiran Vodrahalli, Santiago Ontanon, Nilesh Tripuraneni, et al. Michelangelo: Long context evaluations beyond haystacks via latent structure queries. arXiv preprint arXiv: 2409.12640, 2024.
+
+Xuan Wang, Zhuanhao Wu, Tingzhu Fang, et al. FlashOffloading: Low-latency KV cache offloading for long-context LLM serving. arXiv preprint arXiv: 2611.07542, 2026.
+
+Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming language models with attention sinks. In International Conference on Learning Representations (ICLR), 2024.
+
+Zhiqiang Xie. SGLang HiCache: Fast hierarchical KV caching with your favorite storage backends. LMSYS Blog, https://lmsys.org/blog/2025-09-10-sglang-hicache/, 2025.
+
+Zhiqiang Xie, Zhangheng Huang, Tingwei Huang, Ziyi Xu, Ruiyang Ma, and Christos Kozyrakis. HiSparse: Scaling sparse-attention decoding with hierarchical KV cache management. arXiv preprint arXiv: 2608.07009, 2026a.
+
+Zhiqiang Xie, Ziyi Xu, Mark Zhao, et al. Strata: Hierarchical context caching for long context language model serving. In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI), 2026b.
+
+Yijun Yang, Zeyu Huang, Wenhao Zhu, et al. A controllable examination for long-context language models. In Advances in Neural Information Processing Systems (NeurIPS), 2025a.
+
+Zhuoping Yang, Jinming Zhuang, Xingzhen Chen, Alex K. Jones, and Peipei Zhou. AGILE: Lightweight and efficient asynchronous GPU-SSD integration. In Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC), 2025b.
+
+Jingyang Yuan, Huazuo Gao, Damai Dai, et al. Native sparse attention: Hardware-aligned and natively trainable sparse attention. In Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (ACL), 2025.
+
+Xiang Yue, Tianyu Zheng, Yuansheng Ni, et al. MMMU-Pro: A more robust multi-discipline multi-modal understanding benchmark. In Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (ACL), 2025.
+
+Wen Zan, Jiaqi Zhang, Jianchao Tan, et al. LongCat sparse attention: Taming the lightning via streaming-aware hierarchical cross-layer indexing. arXiv preprint arXiv: 2608.01662, 2026.
+
+Zhenyu Zhang, Ying Sheng, Tianyi Zhou, et al. H2O: Heavy-hitter oracle for efficient generative inference of large language models. Advances in Neural Information Processing Systems (NeurIPS), 36: 34661-34710, 2023.
+
+Xinrui Zheng, Dongliang Wei, Jianxiang Gao, Yixin Song, Zeyu Mi, and Haibo Chen. SolidAttention: Low-Latency SSD-based serving on Memory-Constrained PCs. In 24th USENIX Conference on File and Storage Technologies (FAST), pages 67-82, 2026.
+
+Yinmin Zhong, Shengyu Liu, Junda Chen, et al. DistServe: Disaggregating prefill and decoding for goodput-optimized large language model serving. In 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI), pages 193-210, 2024.
+
+</div>
